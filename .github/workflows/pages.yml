@@ -19,7 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          base64 -d model.b64 > omnix.onnx
+          cat alpha03-[0-4].b64 | base64 -d > omnix.onnx
+          cp alpha03-vocab.json vocab.json
           test -s omnix.onnx
           test -s vocab.json
           mkdir -p site
