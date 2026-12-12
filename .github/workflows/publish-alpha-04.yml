@@ -1,0 +1,28 @@
+name: Publish OMNIX Alpha 0.4
+on:
+  push:
+    paths:
+      - '.github/workflows/publish-alpha-04.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download trained model
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 48922963894 --repo Mat-Al-Gta07/OMNIX-AI --name omnix-web --dir /tmp/omnix
+      - name: Install matching model and vocabulary
+        run: |
+          cp "$(find /tmp/omnix -name omnix.onnx -print -quit)" omnix.onnx
+          cp "$(find /tmp/omnix -name vocab.json -print -quit)" vocab.json
+          test -s omnix.onnx
+          python -m json.tool vocab.json >/dev/null
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add omnix.onnx vocab.json
+          git diff --cached --quiet || git commit -m "Publish OMNIX Alpha 0.4 model"
+          git push
