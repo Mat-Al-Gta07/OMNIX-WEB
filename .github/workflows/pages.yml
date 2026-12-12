@@ -1,7 +1,5 @@
-name: Publicar OMNIX AI
+name: Publicar Alpha 0.3 (manual, legado)
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -9,7 +7,7 @@ permissions:
   id-token: write
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   deploy:
     runs-on: ubuntu-24.04
