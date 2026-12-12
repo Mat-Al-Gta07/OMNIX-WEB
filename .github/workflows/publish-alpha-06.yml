@@ -14,24 +14,2329 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
+    environment: github-pages
     steps:
       - uses: actions/checkout@v4
-      - name: Retrieve trained model
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install onnx onnxruntime
+      - name: Prepare pinned training source
         run: |
-          curl --fail --location --retry 3 'https://nightly.link/Mat-Al-Gta07/OMNIX-AI/actions/runs/48927715484/omnix-web.zip' -o /tmp/model.zip
-          echo '62aa2ddce0160ed416514db1340359f724fb644f7d4fc5edaed07246c9838697  /tmp/model.zip' | sha256sum -c -
-          mkdir -p /tmp/model /tmp/site
-          unzip /tmp/model.zip -d /tmp/model
-          cp index.html logo.css /tmp/site/
-          sed -i 's/Modelo listo/Modelo listo - Alpha 0.6.1/g' /tmp/site/index.html
-          sed -i 's/Modelo listo/Modelo listo — Alpha 0.6.1/g' /tmp/site/index.html
-          cp "$(find /tmp/model -name omnix.onnx -print -quit)" /tmp/site/omnix.onnx
-          cp "$(find /tmp/model -name vocab.json -print -quit)" /tmp/site/vocab.json
-          sed -i 's/omnix\.onnx/omnix.onnx?v=061bb/g; s/vocab\.json/vocab.json?v=061bb/g' /tmp/site/index.html
+          cat > train.py <<'OMNIX_EOF'
+          import torch
+          from torch import nn
+          from pathlib import Path
+          import random
+          torch.manual_seed(42)
+          random.seed(42)
+          DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+          CONTEXT = 64
+          class Omnix(nn.Module):
+              def __init__(self,vocab):
+                  super().__init__()
+                  self.token=nn.Embedding(vocab,192)
+                  self.position=nn.Embedding(CONTEXT,192)
+                  self.layers=nn.TransformerEncoder(nn.TransformerEncoderLayer(192,6,384,batch_first=True,dropout=0.0),3)
+                  self.output=nn.Linear(192,vocab)
+              def forward(self,x):
+                  n=x.shape[1]
+                  h=self.token(x)+self.position(torch.arange(n,device=x.device))
+                  mask=torch.ones(n,n,device=x.device,dtype=torch.bool).triu(1)
+                  return self.output(self.layers(h,mask=mask))
+          def main():
+              lines=Path("corpus.txt").read_text(encoding="utf-8").splitlines()
+              pairs=[(lines[i][10:],lines[i+1][11:]) for i in range(0,len(lines)-1,2) if lines[i].startswith("Pregunta: ") and lines[i+1].startswith("Respuesta: ")]
+              examples=[]
+              for q,a in pairs:
+                  for variant in {q,q.lower(),q.replace("¿",""),q.lower().replace("¿",""),"Hola, "+q.lower()}:
+                      examples.append(("Pregunta: "+variant+"\nRespuesta: ",a+"\n"))
+              chars=sorted(set("".join(q+a for q,a in examples)+" "))
+              lookup={c:i for i,c in enumerate(chars)}
+              xs=[];ys=[]
+              for q,a in examples:
+                  for i,c in enumerate(a):
+                      seq=(q+a[:i])[-CONTEXT:].rjust(CONTEXT)
+                      xs.append([lookup[k] for k in seq]);ys.append(lookup[c])
+              x=torch.tensor(xs,device=DEVICE);y=torch.tensor(ys,device=DEVICE)
+              model=Omnix(len(chars)).to(DEVICE)
+              opt=torch.optim.AdamW(model.parameters(),lr=0.0006)
+              for step in range(12500):
+                  idx=torch.randint(len(x),(16,),device=DEVICE)
+                  loss=nn.functional.cross_entropy(model(x[idx])[:,-1],y[idx])
+                  opt.zero_grad();loss.backward();opt.step()
+                  if step%100==0: print(step,loss.item(),flush=True)
+                  if (step+1)%2500==0: torch.save({"weights":model.state_dict(),"chars":chars},"omnix.pt")
+              model.eval()
+              torch.save({"weights":model.state_dict(),"chars":chars},"omnix.pt")
+              with torch.no_grad():
+                  for q in ["Hola","¿Quién sos?","Hola, ¿quien sos?","¿Qué es una célula?"]:
+                      s="Pregunta: "+q+"\nRespuesta: ";out=""
+                      for _ in range(80):
+                          seq=(s+out)[-CONTEXT:].rjust(CONTEXT)
+                          j=model(torch.tensor([[lookup.get(c,lookup[" "]) for c in seq]],device=DEVICE))[0,-1].argmax().item()
+                          if chars[j]=="\n":break
+                          out+=chars[j]
+                      print(q,repr(out),flush=True)
+          if __name__=="__main__":main()
+          OMNIX_EOF
+          cat > export_browser.py <<'OMNIX_EOF'
+          import json
+          import torch
+          from train import Omnix, CONTEXT
+          checkpoint = torch.load("omnix.pt", map_location="cpu", weights_only=True)
+          chars = checkpoint["chars"]
+          model = Omnix(len(chars))
+          model.load_state_dict(checkpoint["weights"])
+          model.eval()
+          torch.onnx.export(model, torch.zeros((1, CONTEXT), dtype=torch.long), "omnix.onnx", input_names=["tokens"], output_names=["logits"], opset_version=17, dynamo=False)
+          with open("vocab.json","w",encoding="utf-8") as f:
+              json.dump(chars,f,ensure_ascii=False)
+          OMNIX_EOF
+          cat > corpus.txt <<'OMNIX_EOF'
+          Pregunta: Hola
+          Respuesta: Hola, soy OMNIX. ¿En qué puedo ayudarte?
+          Pregunta: Hola, Hola
+          Respuesta: Hola, soy OMNIX. ¿En qué puedo ayudarte?
+          Pregunta: Che, Hola
+          Respuesta: Hola, soy OMNIX. ¿En qué puedo ayudarte?
+          Pregunta: Por favor, Hola
+          Respuesta: Hola, soy OMNIX. ¿En qué puedo ayudarte?
+          Pregunta: Una pregunta: Hola
+          Respuesta: Hola, soy OMNIX. ¿En qué puedo ayudarte?
+          Pregunta: Decime: Hola
+          Respuesta: Hola, soy OMNIX. ¿En qué puedo ayudarte?
+          Pregunta: Quiero saber: Hola
+          Respuesta: Hola, soy OMNIX. ¿En qué puedo ayudarte?
+          Pregunta: Buenas, Hola
+          Respuesta: Hola, soy OMNIX. ¿En qué puedo ayudarte?
+          Pregunta: ¿Qué hacés?
+          Respuesta: Genero texto y respondo preguntas sencillas.
+          Pregunta: Hola, ¿Qué hacés?
+          Respuesta: Genero texto y respondo preguntas sencillas.
+          Pregunta: Che, ¿Qué hacés?
+          Respuesta: Genero texto y respondo preguntas sencillas.
+          Pregunta: Por favor, ¿Qué hacés?
+          Respuesta: Genero texto y respondo preguntas sencillas.
+          Pregunta: Una pregunta: ¿Qué hacés?
+          Respuesta: Genero texto y respondo preguntas sencillas.
+          Pregunta: Decime: ¿Qué hacés?
+          Respuesta: Genero texto y respondo preguntas sencillas.
+          Pregunta: Quiero saber: ¿Qué hacés?
+          Respuesta: Genero texto y respondo preguntas sencillas.
+          Pregunta: Buenas, ¿Qué hacés?
+          Respuesta: Genero texto y respondo preguntas sencillas.
+          Pregunta: ¿Quién sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Hola, ¿Quién sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Che, ¿Quién sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Por favor, ¿Quién sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Una pregunta: ¿Quién sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Decime: ¿Quién sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Quiero saber: ¿Quién sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Buenas, ¿Quién sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: ¿Sabés todo?
+          Respuesta: No. Puedo equivocarme y todavía estoy aprendiendo.
+          Pregunta: Hola, ¿Sabés todo?
+          Respuesta: No. Puedo equivocarme y todavía estoy aprendiendo.
+          Pregunta: Che, ¿Sabés todo?
+          Respuesta: No. Puedo equivocarme y todavía estoy aprendiendo.
+          Pregunta: Por favor, ¿Sabés todo?
+          Respuesta: No. Puedo equivocarme y todavía estoy aprendiendo.
+          Pregunta: Una pregunta: ¿Sabés todo?
+          Respuesta: No. Puedo equivocarme y todavía estoy aprendiendo.
+          Pregunta: Decime: ¿Sabés todo?
+          Respuesta: No. Puedo equivocarme y todavía estoy aprendiendo.
+          Pregunta: Quiero saber: ¿Sabés todo?
+          Respuesta: No. Puedo equivocarme y todavía estoy aprendiendo.
+          Pregunta: Buenas, ¿Sabés todo?
+          Respuesta: No. Puedo equivocarme y todavía estoy aprendiendo.
+          Pregunta: No entiendo
+          Respuesta: Puedo intentar explicarlo de otra manera.
+          Pregunta: Hola, No entiendo
+          Respuesta: Puedo intentar explicarlo de otra manera.
+          Pregunta: Che, No entiendo
+          Respuesta: Puedo intentar explicarlo de otra manera.
+          Pregunta: Por favor, No entiendo
+          Respuesta: Puedo intentar explicarlo de otra manera.
+          Pregunta: Una pregunta: No entiendo
+          Respuesta: Puedo intentar explicarlo de otra manera.
+          Pregunta: Decime: No entiendo
+          Respuesta: Puedo intentar explicarlo de otra manera.
+          Pregunta: Quiero saber: No entiendo
+          Respuesta: Puedo intentar explicarlo de otra manera.
+          Pregunta: Buenas, No entiendo
+          Respuesta: Puedo intentar explicarlo de otra manera.
+          Pregunta: Necesito ayuda
+          Respuesta: Contame qué necesitás y trataré de ayudarte.
+          Pregunta: Hola, Necesito ayuda
+          Respuesta: Contame qué necesitás y trataré de ayudarte.
+          Pregunta: Che, Necesito ayuda
+          Respuesta: Contame qué necesitás y trataré de ayudarte.
+          Pregunta: Por favor, Necesito ayuda
+          Respuesta: Contame qué necesitás y trataré de ayudarte.
+          Pregunta: Una pregunta: Necesito ayuda
+          Respuesta: Contame qué necesitás y trataré de ayudarte.
+          Pregunta: Decime: Necesito ayuda
+          Respuesta: Contame qué necesitás y trataré de ayudarte.
+          Pregunta: Quiero saber: Necesito ayuda
+          Respuesta: Contame qué necesitás y trataré de ayudarte.
+          Pregunta: Buenas, Necesito ayuda
+          Respuesta: Contame qué necesitás y trataré de ayudarte.
+          Pregunta: Gracias
+          Respuesta: De nada.
+          Pregunta: Hola, Gracias
+          Respuesta: De nada.
+          Pregunta: Che, Gracias
+          Respuesta: De nada.
+          Pregunta: Por favor, Gracias
+          Respuesta: De nada.
+          Pregunta: Una pregunta: Gracias
+          Respuesta: De nada.
+          Pregunta: Decime: Gracias
+          Respuesta: De nada.
+          Pregunta: Quiero saber: Gracias
+          Respuesta: De nada.
+          Pregunta: Buenas, Gracias
+          Respuesta: De nada.
+          Pregunta: ¿Podés recordar otros chats?
+          Respuesta: Todavía no tengo memoria persistente.
+          Pregunta: Hola, ¿Podés recordar otros chats?
+          Respuesta: Todavía no tengo memoria persistente.
+          Pregunta: Che, ¿Podés recordar otros chats?
+          Respuesta: Todavía no tengo memoria persistente.
+          Pregunta: Por favor, ¿Podés recordar otros chats?
+          Respuesta: Todavía no tengo memoria persistente.
+          Pregunta: Una pregunta: ¿Podés recordar otros chats?
+          Respuesta: Todavía no tengo memoria persistente.
+          Pregunta: Decime: ¿Podés recordar otros chats?
+          Respuesta: Todavía no tengo memoria persistente.
+          Pregunta: Quiero saber: ¿Podés recordar otros chats?
+          Respuesta: Todavía no tengo memoria persistente.
+          Pregunta: Buenas, ¿Podés recordar otros chats?
+          Respuesta: Todavía no tengo memoria persistente.
+          Pregunta: ¿Podés buscar en internet?
+          Respuesta: No tengo acceso a internet desde este modelo.
+          Pregunta: Hola, ¿Podés buscar en internet?
+          Respuesta: No tengo acceso a internet desde este modelo.
+          Pregunta: Che, ¿Podés buscar en internet?
+          Respuesta: No tengo acceso a internet desde este modelo.
+          Pregunta: Por favor, ¿Podés buscar en internet?
+          Respuesta: No tengo acceso a internet desde este modelo.
+          Pregunta: Una pregunta: ¿Podés buscar en internet?
+          Respuesta: No tengo acceso a internet desde este modelo.
+          Pregunta: Decime: ¿Podés buscar en internet?
+          Respuesta: No tengo acceso a internet desde este modelo.
+          Pregunta: Quiero saber: ¿Podés buscar en internet?
+          Respuesta: No tengo acceso a internet desde este modelo.
+          Pregunta: Buenas, ¿Podés buscar en internet?
+          Respuesta: No tengo acceso a internet desde este modelo.
+          Pregunta: ¿Qué hago si no sé algo?
+          Respuesta: Podés buscar información confiable y pedir ayuda.
+          Pregunta: Hola, ¿Qué hago si no sé algo?
+          Respuesta: Podés buscar información confiable y pedir ayuda.
+          Pregunta: Che, ¿Qué hago si no sé algo?
+          Respuesta: Podés buscar información confiable y pedir ayuda.
+          Pregunta: Por favor, ¿Qué hago si no sé algo?
+          Respuesta: Podés buscar información confiable y pedir ayuda.
+          Pregunta: Una pregunta: ¿Qué hago si no sé algo?
+          Respuesta: Podés buscar información confiable y pedir ayuda.
+          Pregunta: Decime: ¿Qué hago si no sé algo?
+          Respuesta: Podés buscar información confiable y pedir ayuda.
+          Pregunta: Quiero saber: ¿Qué hago si no sé algo?
+          Respuesta: Podés buscar información confiable y pedir ayuda.
+          Pregunta: Buenas, ¿Qué hago si no sé algo?
+          Respuesta: Podés buscar información confiable y pedir ayuda.
+          Pregunta: ¿Cómo estudio?
+          Respuesta: Dividí el tema en partes y practicá con preguntas.
+          Pregunta: Hola, ¿Cómo estudio?
+          Respuesta: Dividí el tema en partes y practicá con preguntas.
+          Pregunta: Che, ¿Cómo estudio?
+          Respuesta: Dividí el tema en partes y practicá con preguntas.
+          Pregunta: Por favor, ¿Cómo estudio?
+          Respuesta: Dividí el tema en partes y practicá con preguntas.
+          Pregunta: Una pregunta: ¿Cómo estudio?
+          Respuesta: Dividí el tema en partes y practicá con preguntas.
+          Pregunta: Decime: ¿Cómo estudio?
+          Respuesta: Dividí el tema en partes y practicá con preguntas.
+          Pregunta: Quiero saber: ¿Cómo estudio?
+          Respuesta: Dividí el tema en partes y practicá con preguntas.
+          Pregunta: Buenas, ¿Cómo estudio?
+          Respuesta: Dividí el tema en partes y practicá con preguntas.
+          Pregunta: ¿Podés inventar datos?
+          Respuesta: No debería presentar datos inventados como hechos.
+          Pregunta: Hola, ¿Podés inventar datos?
+          Respuesta: No debería presentar datos inventados como hechos.
+          Pregunta: Che, ¿Podés inventar datos?
+          Respuesta: No debería presentar datos inventados como hechos.
+          Pregunta: Por favor, ¿Podés inventar datos?
+          Respuesta: No debería presentar datos inventados como hechos.
+          Pregunta: Una pregunta: ¿Podés inventar datos?
+          Respuesta: No debería presentar datos inventados como hechos.
+          Pregunta: Decime: ¿Podés inventar datos?
+          Respuesta: No debería presentar datos inventados como hechos.
+          Pregunta: Quiero saber: ¿Podés inventar datos?
+          Respuesta: No debería presentar datos inventados como hechos.
+          Pregunta: Buenas, ¿Podés inventar datos?
+          Respuesta: No debería presentar datos inventados como hechos.
+          Pregunta: ¿Cómo te llamás?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Hola, ¿Cómo te llamás?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Che, ¿Cómo te llamás?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Por favor, ¿Cómo te llamás?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Una pregunta: ¿Cómo te llamás?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Decime: ¿Cómo te llamás?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Quiero saber: ¿Cómo te llamás?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Buenas, ¿Cómo te llamás?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: ¿Cómo estás?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Hola, ¿Cómo estás?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Che, ¿Cómo estás?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Por favor, ¿Cómo estás?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Una pregunta: ¿Cómo estás?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Decime: ¿Cómo estás?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Quiero saber: ¿Cómo estás?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Buenas, ¿Cómo estás?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: ¿Qué podés hacer?
+          Respuesta: Puedo generar texto y responder algunas preguntas sencillas.
+          Pregunta: Hola, ¿Qué podés hacer?
+          Respuesta: Puedo generar texto y responder algunas preguntas sencillas.
+          Pregunta: Che, ¿Qué podés hacer?
+          Respuesta: Puedo generar texto y responder algunas preguntas sencillas.
+          Pregunta: Por favor, ¿Qué podés hacer?
+          Respuesta: Puedo generar texto y responder algunas preguntas sencillas.
+          Pregunta: Una pregunta: ¿Qué podés hacer?
+          Respuesta: Puedo generar texto y responder algunas preguntas sencillas.
+          Pregunta: Decime: ¿Qué podés hacer?
+          Respuesta: Puedo generar texto y responder algunas preguntas sencillas.
+          Pregunta: Quiero saber: ¿Qué podés hacer?
+          Respuesta: Puedo generar texto y responder algunas preguntas sencillas.
+          Pregunta: Buenas, ¿Qué podés hacer?
+          Respuesta: Puedo generar texto y responder algunas preguntas sencillas.
+          Pregunta: Adiós
+          Respuesta: Hasta luego.
+          Pregunta: Hola, Adiós
+          Respuesta: Hasta luego.
+          Pregunta: Che, Adiós
+          Respuesta: Hasta luego.
+          Pregunta: Por favor, Adiós
+          Respuesta: Hasta luego.
+          Pregunta: Una pregunta: Adiós
+          Respuesta: Hasta luego.
+          Pregunta: Decime: Adiós
+          Respuesta: Hasta luego.
+          Pregunta: Quiero saber: Adiós
+          Respuesta: Hasta luego.
+          Pregunta: Buenas, Adiós
+          Respuesta: Hasta luego.
+          Pregunta: ¿Qué es una célula?
+          Respuesta: Es la unidad básica de los seres vivos.
+          Pregunta: Hola, ¿Qué es una célula?
+          Respuesta: Es la unidad básica de los seres vivos.
+          Pregunta: Che, ¿Qué es una célula?
+          Respuesta: Es la unidad básica de los seres vivos.
+          Pregunta: Por favor, ¿Qué es una célula?
+          Respuesta: Es la unidad básica de los seres vivos.
+          Pregunta: Una pregunta: ¿Qué es una célula?
+          Respuesta: Es la unidad básica de los seres vivos.
+          Pregunta: Decime: ¿Qué es una célula?
+          Respuesta: Es la unidad básica de los seres vivos.
+          Pregunta: Quiero saber: ¿Qué es una célula?
+          Respuesta: Es la unidad básica de los seres vivos.
+          Pregunta: Buenas, ¿Qué es una célula?
+          Respuesta: Es la unidad básica de los seres vivos.
+          Pregunta: ¿Qué es el Sol?
+          Respuesta: Es una estrella.
+          Pregunta: Hola, ¿Qué es el Sol?
+          Respuesta: Es una estrella.
+          Pregunta: Che, ¿Qué es el Sol?
+          Respuesta: Es una estrella.
+          Pregunta: Por favor, ¿Qué es el Sol?
+          Respuesta: Es una estrella.
+          Pregunta: Una pregunta: ¿Qué es el Sol?
+          Respuesta: Es una estrella.
+          Pregunta: Decime: ¿Qué es el Sol?
+          Respuesta: Es una estrella.
+          Pregunta: Quiero saber: ¿Qué es el Sol?
+          Respuesta: Es una estrella.
+          Pregunta: Buenas, ¿Qué es el Sol?
+          Respuesta: Es una estrella.
+          Pregunta: ¿Qué es la Tierra?
+          Respuesta: Es el planeta donde vivimos.
+          Pregunta: Hola, ¿Qué es la Tierra?
+          Respuesta: Es el planeta donde vivimos.
+          Pregunta: Che, ¿Qué es la Tierra?
+          Respuesta: Es el planeta donde vivimos.
+          Pregunta: Por favor, ¿Qué es la Tierra?
+          Respuesta: Es el planeta donde vivimos.
+          Pregunta: Una pregunta: ¿Qué es la Tierra?
+          Respuesta: Es el planeta donde vivimos.
+          Pregunta: Decime: ¿Qué es la Tierra?
+          Respuesta: Es el planeta donde vivimos.
+          Pregunta: Quiero saber: ¿Qué es la Tierra?
+          Respuesta: Es el planeta donde vivimos.
+          Pregunta: Buenas, ¿Qué es la Tierra?
+          Respuesta: Es el planeta donde vivimos.
+          Pregunta: ¿Qué es el básquet?
+          Respuesta: Es un deporte de equipo.
+          Pregunta: Hola, ¿Qué es el básquet?
+          Respuesta: Es un deporte de equipo.
+          Pregunta: Che, ¿Qué es el básquet?
+          Respuesta: Es un deporte de equipo.
+          Pregunta: Por favor, ¿Qué es el básquet?
+          Respuesta: Es un deporte de equipo.
+          Pregunta: Una pregunta: ¿Qué es el básquet?
+          Respuesta: Es un deporte de equipo.
+          Pregunta: Decime: ¿Qué es el básquet?
+          Respuesta: Es un deporte de equipo.
+          Pregunta: Quiero saber: ¿Qué es el básquet?
+          Respuesta: Es un deporte de equipo.
+          Pregunta: Buenas, ¿Qué es el básquet?
+          Respuesta: Es un deporte de equipo.
+          Pregunta: ¿Qué es un simulador?
+          Respuesta: Es un sistema que representa una situación real.
+          Pregunta: Hola, ¿Qué es un simulador?
+          Respuesta: Es un sistema que representa una situación real.
+          Pregunta: Che, ¿Qué es un simulador?
+          Respuesta: Es un sistema que representa una situación real.
+          Pregunta: Por favor, ¿Qué es un simulador?
+          Respuesta: Es un sistema que representa una situación real.
+          Pregunta: Una pregunta: ¿Qué es un simulador?
+          Respuesta: Es un sistema que representa una situación real.
+          Pregunta: Decime: ¿Qué es un simulador?
+          Respuesta: Es un sistema que representa una situación real.
+          Pregunta: Quiero saber: ¿Qué es un simulador?
+          Respuesta: Es un sistema que representa una situación real.
+          Pregunta: Buenas, ¿Qué es un simulador?
+          Respuesta: Es un sistema que representa una situación real.
+          Pregunta: ¿Qué es el agua?
+          Respuesta: Es una sustancia formada por hidrógeno y oxígeno.
+          Pregunta: Hola, ¿Qué es el agua?
+          Respuesta: Es una sustancia formada por hidrógeno y oxígeno.
+          Pregunta: Che, ¿Qué es el agua?
+          Respuesta: Es una sustancia formada por hidrógeno y oxígeno.
+          Pregunta: Por favor, ¿Qué es el agua?
+          Respuesta: Es una sustancia formada por hidrógeno y oxígeno.
+          Pregunta: Una pregunta: ¿Qué es el agua?
+          Respuesta: Es una sustancia formada por hidrógeno y oxígeno.
+          Pregunta: Decime: ¿Qué es el agua?
+          Respuesta: Es una sustancia formada por hidrógeno y oxígeno.
+          Pregunta: Quiero saber: ¿Qué es el agua?
+          Respuesta: Es una sustancia formada por hidrógeno y oxígeno.
+          Pregunta: Buenas, ¿Qué es el agua?
+          Respuesta: Es una sustancia formada por hidrógeno y oxígeno.
+          Pregunta: Buen día
+          Respuesta: Buen día. ¿Cómo puedo ayudarte?
+          Pregunta: Hola, Buen día
+          Respuesta: Buen día. ¿Cómo puedo ayudarte?
+          Pregunta: Che, Buen día
+          Respuesta: Buen día. ¿Cómo puedo ayudarte?
+          Pregunta: Por favor, Buen día
+          Respuesta: Buen día. ¿Cómo puedo ayudarte?
+          Pregunta: Una pregunta: Buen día
+          Respuesta: Buen día. ¿Cómo puedo ayudarte?
+          Pregunta: Decime: Buen día
+          Respuesta: Buen día. ¿Cómo puedo ayudarte?
+          Pregunta: Quiero saber: Buen día
+          Respuesta: Buen día. ¿Cómo puedo ayudarte?
+          Pregunta: Buenas, Buen día
+          Respuesta: Buen día. ¿Cómo puedo ayudarte?
+          Pregunta: Buenas noches
+          Respuesta: Buenas noches.
+          Pregunta: Hola, Buenas noches
+          Respuesta: Buenas noches.
+          Pregunta: Che, Buenas noches
+          Respuesta: Buenas noches.
+          Pregunta: Por favor, Buenas noches
+          Respuesta: Buenas noches.
+          Pregunta: Una pregunta: Buenas noches
+          Respuesta: Buenas noches.
+          Pregunta: Decime: Buenas noches
+          Respuesta: Buenas noches.
+          Pregunta: Quiero saber: Buenas noches
+          Respuesta: Buenas noches.
+          Pregunta: Buenas, Buenas noches
+          Respuesta: Buenas noches.
+          Pregunta: ¿Quién eres?
+          Respuesta: Soy OMNIX, un modelo experimental.
+          Pregunta: Hola, ¿Quién eres?
+          Respuesta: Soy OMNIX, un modelo experimental.
+          Pregunta: Che, ¿Quién eres?
+          Respuesta: Soy OMNIX, un modelo experimental.
+          Pregunta: Por favor, ¿Quién eres?
+          Respuesta: Soy OMNIX, un modelo experimental.
+          Pregunta: Una pregunta: ¿Quién eres?
+          Respuesta: Soy OMNIX, un modelo experimental.
+          Pregunta: Decime: ¿Quién eres?
+          Respuesta: Soy OMNIX, un modelo experimental.
+          Pregunta: Quiero saber: ¿Quién eres?
+          Respuesta: Soy OMNIX, un modelo experimental.
+          Pregunta: Buenas, ¿Quién eres?
+          Respuesta: Soy OMNIX, un modelo experimental.
+          Pregunta: ¿Qué es estudiar?
+          Respuesta: Es aprender mediante la práctica y la lectura.
+          Pregunta: Hola, ¿Qué es estudiar?
+          Respuesta: Es aprender mediante la práctica y la lectura.
+          Pregunta: Che, ¿Qué es estudiar?
+          Respuesta: Es aprender mediante la práctica y la lectura.
+          Pregunta: Por favor, ¿Qué es estudiar?
+          Respuesta: Es aprender mediante la práctica y la lectura.
+          Pregunta: Una pregunta: ¿Qué es estudiar?
+          Respuesta: Es aprender mediante la práctica y la lectura.
+          Pregunta: Decime: ¿Qué es estudiar?
+          Respuesta: Es aprender mediante la práctica y la lectura.
+          Pregunta: Quiero saber: ¿Qué es estudiar?
+          Respuesta: Es aprender mediante la práctica y la lectura.
+          Pregunta: Buenas, ¿Qué es estudiar?
+          Respuesta: Es aprender mediante la práctica y la lectura.
+          Pregunta: ¿Qué es una computadora?
+          Respuesta: Es una máquina que procesa información.
+          Pregunta: Hola, ¿Qué es una computadora?
+          Respuesta: Es una máquina que procesa información.
+          Pregunta: Che, ¿Qué es una computadora?
+          Respuesta: Es una máquina que procesa información.
+          Pregunta: Por favor, ¿Qué es una computadora?
+          Respuesta: Es una máquina que procesa información.
+          Pregunta: Una pregunta: ¿Qué es una computadora?
+          Respuesta: Es una máquina que procesa información.
+          Pregunta: Decime: ¿Qué es una computadora?
+          Respuesta: Es una máquina que procesa información.
+          Pregunta: Quiero saber: ¿Qué es una computadora?
+          Respuesta: Es una máquina que procesa información.
+          Pregunta: Buenas, ¿Qué es una computadora?
+          Respuesta: Es una máquina que procesa información.
+          Pregunta: Buenas
+          Respuesta: Hola, soy OMNIX.
+          Pregunta: Hola, Buenas
+          Respuesta: Hola, soy OMNIX.
+          Pregunta: Che, Buenas
+          Respuesta: Hola, soy OMNIX.
+          Pregunta: Por favor, Buenas
+          Respuesta: Hola, soy OMNIX.
+          Pregunta: Una pregunta: Buenas
+          Respuesta: Hola, soy OMNIX.
+          Pregunta: Decime: Buenas
+          Respuesta: Hola, soy OMNIX.
+          Pregunta: Quiero saber: Buenas
+          Respuesta: Hola, soy OMNIX.
+          Pregunta: Buenas, Buenas
+          Respuesta: Hola, soy OMNIX.
+          Pregunta: Hola, ¿quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Hola, Hola, ¿quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Che, Hola, ¿quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Por favor, Hola, ¿quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Una pregunta: Hola, ¿quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Decime: Hola, ¿quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Quiero saber: Hola, ¿quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Buenas, Hola, ¿quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Quién sos
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Hola, Quién sos
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Che, Quién sos
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Por favor, Quién sos
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Una pregunta: Quién sos
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Decime: Quién sos
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Quiero saber: Quién sos
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Buenas, Quién sos
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Hola, Quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Che, Quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Por favor, Quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Una pregunta: Quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Decime: Quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Quiero saber: Quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Buenas, Quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Qué sos
+          Respuesta: Soy un modelo de inteligencia artificial experimental.
+          Pregunta: Hola, Qué sos
+          Respuesta: Soy un modelo de inteligencia artificial experimental.
+          Pregunta: Che, Qué sos
+          Respuesta: Soy un modelo de inteligencia artificial experimental.
+          Pregunta: Por favor, Qué sos
+          Respuesta: Soy un modelo de inteligencia artificial experimental.
+          Pregunta: Una pregunta: Qué sos
+          Respuesta: Soy un modelo de inteligencia artificial experimental.
+          Pregunta: Decime: Qué sos
+          Respuesta: Soy un modelo de inteligencia artificial experimental.
+          Pregunta: Quiero saber: Qué sos
+          Respuesta: Soy un modelo de inteligencia artificial experimental.
+          Pregunta: Buenas, Qué sos
+          Respuesta: Soy un modelo de inteligencia artificial experimental.
+          Pregunta: ¿Sos una persona?
+          Respuesta: No, soy un modelo de inteligencia artificial.
+          Pregunta: Hola, ¿Sos una persona?
+          Respuesta: No, soy un modelo de inteligencia artificial.
+          Pregunta: Che, ¿Sos una persona?
+          Respuesta: No, soy un modelo de inteligencia artificial.
+          Pregunta: Por favor, ¿Sos una persona?
+          Respuesta: No, soy un modelo de inteligencia artificial.
+          Pregunta: Una pregunta: ¿Sos una persona?
+          Respuesta: No, soy un modelo de inteligencia artificial.
+          Pregunta: Decime: ¿Sos una persona?
+          Respuesta: No, soy un modelo de inteligencia artificial.
+          Pregunta: Quiero saber: ¿Sos una persona?
+          Respuesta: No, soy un modelo de inteligencia artificial.
+          Pregunta: Buenas, ¿Sos una persona?
+          Respuesta: No, soy un modelo de inteligencia artificial.
+          Pregunta: ¿Cómo funciona OMNIX?
+          Respuesta: Genero texto a partir de patrones aprendidos durante el entrenamiento.
+          Pregunta: Hola, ¿Cómo funciona OMNIX?
+          Respuesta: Genero texto a partir de patrones aprendidos durante el entrenamiento.
+          Pregunta: Che, ¿Cómo funciona OMNIX?
+          Respuesta: Genero texto a partir de patrones aprendidos durante el entrenamiento.
+          Pregunta: Por favor, ¿Cómo funciona OMNIX?
+          Respuesta: Genero texto a partir de patrones aprendidos durante el entrenamiento.
+          Pregunta: Una pregunta: ¿Cómo funciona OMNIX?
+          Respuesta: Genero texto a partir de patrones aprendidos durante el entrenamiento.
+          Pregunta: Decime: ¿Cómo funciona OMNIX?
+          Respuesta: Genero texto a partir de patrones aprendidos durante el entrenamiento.
+          Pregunta: Quiero saber: ¿Cómo funciona OMNIX?
+          Respuesta: Genero texto a partir de patrones aprendidos durante el entrenamiento.
+          Pregunta: Buenas, ¿Cómo funciona OMNIX?
+          Respuesta: Genero texto a partir de patrones aprendidos durante el entrenamiento.
+          Pregunta: ¿Podés equivocarte?
+          Respuesta: Sí, puedo cometer errores.
+          Pregunta: Hola, ¿Podés equivocarte?
+          Respuesta: Sí, puedo cometer errores.
+          Pregunta: Che, ¿Podés equivocarte?
+          Respuesta: Sí, puedo cometer errores.
+          Pregunta: Por favor, ¿Podés equivocarte?
+          Respuesta: Sí, puedo cometer errores.
+          Pregunta: Una pregunta: ¿Podés equivocarte?
+          Respuesta: Sí, puedo cometer errores.
+          Pregunta: Decime: ¿Podés equivocarte?
+          Respuesta: Sí, puedo cometer errores.
+          Pregunta: Quiero saber: ¿Podés equivocarte?
+          Respuesta: Sí, puedo cometer errores.
+          Pregunta: Buenas, ¿Podés equivocarte?
+          Respuesta: Sí, puedo cometer errores.
+          Pregunta: ¿Qué significa IA?
+          Respuesta: Inteligencia artificial.
+          Pregunta: Hola, ¿Qué significa IA?
+          Respuesta: Inteligencia artificial.
+          Pregunta: Che, ¿Qué significa IA?
+          Respuesta: Inteligencia artificial.
+          Pregunta: Por favor, ¿Qué significa IA?
+          Respuesta: Inteligencia artificial.
+          Pregunta: Una pregunta: ¿Qué significa IA?
+          Respuesta: Inteligencia artificial.
+          Pregunta: Decime: ¿Qué significa IA?
+          Respuesta: Inteligencia artificial.
+          Pregunta: Quiero saber: ¿Qué significa IA?
+          Respuesta: Inteligencia artificial.
+          Pregunta: Buenas, ¿Qué significa IA?
+          Respuesta: Inteligencia artificial.
+          Pregunta: ¿Qué es un átomo?
+          Respuesta: Es una unidad básica de la materia.
+          Pregunta: Hola, ¿Qué es un átomo?
+          Respuesta: Es una unidad básica de la materia.
+          Pregunta: Che, ¿Qué es un átomo?
+          Respuesta: Es una unidad básica de la materia.
+          Pregunta: Por favor, ¿Qué es un átomo?
+          Respuesta: Es una unidad básica de la materia.
+          Pregunta: Una pregunta: ¿Qué es un átomo?
+          Respuesta: Es una unidad básica de la materia.
+          Pregunta: Decime: ¿Qué es un átomo?
+          Respuesta: Es una unidad básica de la materia.
+          Pregunta: Quiero saber: ¿Qué es un átomo?
+          Respuesta: Es una unidad básica de la materia.
+          Pregunta: Buenas, ¿Qué es un átomo?
+          Respuesta: Es una unidad básica de la materia.
+          Pregunta: ¿Qué es una planta?
+          Respuesta: Es un ser vivo que generalmente realiza fotosíntesis.
+          Pregunta: Hola, ¿Qué es una planta?
+          Respuesta: Es un ser vivo que generalmente realiza fotosíntesis.
+          Pregunta: Che, ¿Qué es una planta?
+          Respuesta: Es un ser vivo que generalmente realiza fotosíntesis.
+          Pregunta: Por favor, ¿Qué es una planta?
+          Respuesta: Es un ser vivo que generalmente realiza fotosíntesis.
+          Pregunta: Una pregunta: ¿Qué es una planta?
+          Respuesta: Es un ser vivo que generalmente realiza fotosíntesis.
+          Pregunta: Decime: ¿Qué es una planta?
+          Respuesta: Es un ser vivo que generalmente realiza fotosíntesis.
+          Pregunta: Quiero saber: ¿Qué es una planta?
+          Respuesta: Es un ser vivo que generalmente realiza fotosíntesis.
+          Pregunta: Buenas, ¿Qué es una planta?
+          Respuesta: Es un ser vivo que generalmente realiza fotosíntesis.
+          Pregunta: ¿Qué es la Luna?
+          Respuesta: Es el satélite natural de la Tierra.
+          Pregunta: Hola, ¿Qué es la Luna?
+          Respuesta: Es el satélite natural de la Tierra.
+          Pregunta: Che, ¿Qué es la Luna?
+          Respuesta: Es el satélite natural de la Tierra.
+          Pregunta: Por favor, ¿Qué es la Luna?
+          Respuesta: Es el satélite natural de la Tierra.
+          Pregunta: Una pregunta: ¿Qué es la Luna?
+          Respuesta: Es el satélite natural de la Tierra.
+          Pregunta: Decime: ¿Qué es la Luna?
+          Respuesta: Es el satélite natural de la Tierra.
+          Pregunta: Quiero saber: ¿Qué es la Luna?
+          Respuesta: Es el satélite natural de la Tierra.
+          Pregunta: Buenas, ¿Qué es la Luna?
+          Respuesta: Es el satélite natural de la Tierra.
+          Pregunta: ¿Qué es un planeta?
+          Respuesta: Es un cuerpo celeste que orbita una estrella.
+          Pregunta: Hola, ¿Qué es un planeta?
+          Respuesta: Es un cuerpo celeste que orbita una estrella.
+          Pregunta: Che, ¿Qué es un planeta?
+          Respuesta: Es un cuerpo celeste que orbita una estrella.
+          Pregunta: Por favor, ¿Qué es un planeta?
+          Respuesta: Es un cuerpo celeste que orbita una estrella.
+          Pregunta: Una pregunta: ¿Qué es un planeta?
+          Respuesta: Es un cuerpo celeste que orbita una estrella.
+          Pregunta: Decime: ¿Qué es un planeta?
+          Respuesta: Es un cuerpo celeste que orbita una estrella.
+          Pregunta: Quiero saber: ¿Qué es un planeta?
+          Respuesta: Es un cuerpo celeste que orbita una estrella.
+          Pregunta: Buenas, ¿Qué es un planeta?
+          Respuesta: Es un cuerpo celeste que orbita una estrella.
+          Pregunta: ¿Qué es la gravedad?
+          Respuesta: Es la atracción entre cuerpos con masa.
+          Pregunta: Hola, ¿Qué es la gravedad?
+          Respuesta: Es la atracción entre cuerpos con masa.
+          Pregunta: Che, ¿Qué es la gravedad?
+          Respuesta: Es la atracción entre cuerpos con masa.
+          Pregunta: Por favor, ¿Qué es la gravedad?
+          Respuesta: Es la atracción entre cuerpos con masa.
+          Pregunta: Una pregunta: ¿Qué es la gravedad?
+          Respuesta: Es la atracción entre cuerpos con masa.
+          Pregunta: Decime: ¿Qué es la gravedad?
+          Respuesta: Es la atracción entre cuerpos con masa.
+          Pregunta: Quiero saber: ¿Qué es la gravedad?
+          Respuesta: Es la atracción entre cuerpos con masa.
+          Pregunta: Buenas, ¿Qué es la gravedad?
+          Respuesta: Es la atracción entre cuerpos con masa.
+          Pregunta: ¿Qué es la historia?
+          Respuesta: Es el estudio del pasado humano.
+          Pregunta: Hola, ¿Qué es la historia?
+          Respuesta: Es el estudio del pasado humano.
+          Pregunta: Che, ¿Qué es la historia?
+          Respuesta: Es el estudio del pasado humano.
+          Pregunta: Por favor, ¿Qué es la historia?
+          Respuesta: Es el estudio del pasado humano.
+          Pregunta: Una pregunta: ¿Qué es la historia?
+          Respuesta: Es el estudio del pasado humano.
+          Pregunta: Decime: ¿Qué es la historia?
+          Respuesta: Es el estudio del pasado humano.
+          Pregunta: Quiero saber: ¿Qué es la historia?
+          Respuesta: Es el estudio del pasado humano.
+          Pregunta: Buenas, ¿Qué es la historia?
+          Respuesta: Es el estudio del pasado humano.
+          Pregunta: ¿Qué es la geografía?
+          Respuesta: Es el estudio del espacio geográfico.
+          Pregunta: Hola, ¿Qué es la geografía?
+          Respuesta: Es el estudio del espacio geográfico.
+          Pregunta: Che, ¿Qué es la geografía?
+          Respuesta: Es el estudio del espacio geográfico.
+          Pregunta: Por favor, ¿Qué es la geografía?
+          Respuesta: Es el estudio del espacio geográfico.
+          Pregunta: Una pregunta: ¿Qué es la geografía?
+          Respuesta: Es el estudio del espacio geográfico.
+          Pregunta: Decime: ¿Qué es la geografía?
+          Respuesta: Es el estudio del espacio geográfico.
+          Pregunta: Quiero saber: ¿Qué es la geografía?
+          Respuesta: Es el estudio del espacio geográfico.
+          Pregunta: Buenas, ¿Qué es la geografía?
+          Respuesta: Es el estudio del espacio geográfico.
+          Pregunta: ¿Qué es un libro?
+          Respuesta: Es una obra escrita que puede contener información o historias.
+          Pregunta: Hola, ¿Qué es un libro?
+          Respuesta: Es una obra escrita que puede contener información o historias.
+          Pregunta: Che, ¿Qué es un libro?
+          Respuesta: Es una obra escrita que puede contener información o historias.
+          Pregunta: Por favor, ¿Qué es un libro?
+          Respuesta: Es una obra escrita que puede contener información o historias.
+          Pregunta: Una pregunta: ¿Qué es un libro?
+          Respuesta: Es una obra escrita que puede contener información o historias.
+          Pregunta: Decime: ¿Qué es un libro?
+          Respuesta: Es una obra escrita que puede contener información o historias.
+          Pregunta: Quiero saber: ¿Qué es un libro?
+          Respuesta: Es una obra escrita que puede contener información o historias.
+          Pregunta: Buenas, ¿Qué es un libro?
+          Respuesta: Es una obra escrita que puede contener información o historias.
+          Pregunta: ¿Qué es el deporte?
+          Respuesta: Es una actividad física que puede tener reglas y competencias.
+          Pregunta: Hola, ¿Qué es el deporte?
+          Respuesta: Es una actividad física que puede tener reglas y competencias.
+          Pregunta: Che, ¿Qué es el deporte?
+          Respuesta: Es una actividad física que puede tener reglas y competencias.
+          Pregunta: Por favor, ¿Qué es el deporte?
+          Respuesta: Es una actividad física que puede tener reglas y competencias.
+          Pregunta: Una pregunta: ¿Qué es el deporte?
+          Respuesta: Es una actividad física que puede tener reglas y competencias.
+          Pregunta: Decime: ¿Qué es el deporte?
+          Respuesta: Es una actividad física que puede tener reglas y competencias.
+          Pregunta: Quiero saber: ¿Qué es el deporte?
+          Respuesta: Es una actividad física que puede tener reglas y competencias.
+          Pregunta: Buenas, ¿Qué es el deporte?
+          Respuesta: Es una actividad física que puede tener reglas y competencias.
+          Pregunta: ¿Qué es un videojuego?
+          Respuesta: Es un juego interactivo digital.
+          Pregunta: Hola, ¿Qué es un videojuego?
+          Respuesta: Es un juego interactivo digital.
+          Pregunta: Che, ¿Qué es un videojuego?
+          Respuesta: Es un juego interactivo digital.
+          Pregunta: Por favor, ¿Qué es un videojuego?
+          Respuesta: Es un juego interactivo digital.
+          Pregunta: Una pregunta: ¿Qué es un videojuego?
+          Respuesta: Es un juego interactivo digital.
+          Pregunta: Decime: ¿Qué es un videojuego?
+          Respuesta: Es un juego interactivo digital.
+          Pregunta: Quiero saber: ¿Qué es un videojuego?
+          Respuesta: Es un juego interactivo digital.
+          Pregunta: Buenas, ¿Qué es un videojuego?
+          Respuesta: Es un juego interactivo digital.
+          Pregunta: ¿Qué es un teclado?
+          Respuesta: Es un dispositivo que permite introducir texto.
+          Pregunta: Hola, ¿Qué es un teclado?
+          Respuesta: Es un dispositivo que permite introducir texto.
+          Pregunta: Che, ¿Qué es un teclado?
+          Respuesta: Es un dispositivo que permite introducir texto.
+          Pregunta: Por favor, ¿Qué es un teclado?
+          Respuesta: Es un dispositivo que permite introducir texto.
+          Pregunta: Una pregunta: ¿Qué es un teclado?
+          Respuesta: Es un dispositivo que permite introducir texto.
+          Pregunta: Decime: ¿Qué es un teclado?
+          Respuesta: Es un dispositivo que permite introducir texto.
+          Pregunta: Quiero saber: ¿Qué es un teclado?
+          Respuesta: Es un dispositivo que permite introducir texto.
+          Pregunta: Buenas, ¿Qué es un teclado?
+          Respuesta: Es un dispositivo que permite introducir texto.
+          Pregunta: ¿Qué es internet?
+          Respuesta: Es una red mundial de redes informáticas.
+          Pregunta: Hola, ¿Qué es internet?
+          Respuesta: Es una red mundial de redes informáticas.
+          Pregunta: Che, ¿Qué es internet?
+          Respuesta: Es una red mundial de redes informáticas.
+          Pregunta: Por favor, ¿Qué es internet?
+          Respuesta: Es una red mundial de redes informáticas.
+          Pregunta: Una pregunta: ¿Qué es internet?
+          Respuesta: Es una red mundial de redes informáticas.
+          Pregunta: Decime: ¿Qué es internet?
+          Respuesta: Es una red mundial de redes informáticas.
+          Pregunta: Quiero saber: ¿Qué es internet?
+          Respuesta: Es una red mundial de redes informáticas.
+          Pregunta: Buenas, ¿Qué es internet?
+          Respuesta: Es una red mundial de redes informáticas.
+          Pregunta: ¿Qué es una palabra?
+          Respuesta: Es una unidad del lenguaje.
+          Pregunta: Hola, ¿Qué es una palabra?
+          Respuesta: Es una unidad del lenguaje.
+          Pregunta: Che, ¿Qué es una palabra?
+          Respuesta: Es una unidad del lenguaje.
+          Pregunta: Por favor, ¿Qué es una palabra?
+          Respuesta: Es una unidad del lenguaje.
+          Pregunta: Una pregunta: ¿Qué es una palabra?
+          Respuesta: Es una unidad del lenguaje.
+          Pregunta: Decime: ¿Qué es una palabra?
+          Respuesta: Es una unidad del lenguaje.
+          Pregunta: Quiero saber: ¿Qué es una palabra?
+          Respuesta: Es una unidad del lenguaje.
+          Pregunta: Buenas, ¿Qué es una palabra?
+          Respuesta: Es una unidad del lenguaje.
+          Pregunta: ¿Qué es una oración?
+          Respuesta: Es una unidad gramatical con sentido.
+          Pregunta: Hola, ¿Qué es una oración?
+          Respuesta: Es una unidad gramatical con sentido.
+          Pregunta: Che, ¿Qué es una oración?
+          Respuesta: Es una unidad gramatical con sentido.
+          Pregunta: Por favor, ¿Qué es una oración?
+          Respuesta: Es una unidad gramatical con sentido.
+          Pregunta: Una pregunta: ¿Qué es una oración?
+          Respuesta: Es una unidad gramatical con sentido.
+          Pregunta: Decime: ¿Qué es una oración?
+          Respuesta: Es una unidad gramatical con sentido.
+          Pregunta: Quiero saber: ¿Qué es una oración?
+          Respuesta: Es una unidad gramatical con sentido.
+          Pregunta: Buenas, ¿Qué es una oración?
+          Respuesta: Es una unidad gramatical con sentido.
+          Pregunta: Muchas gracias
+          Respuesta: De nada.
+          Pregunta: Hola, Muchas gracias
+          Respuesta: De nada.
+          Pregunta: Che, Muchas gracias
+          Respuesta: De nada.
+          Pregunta: Por favor, Muchas gracias
+          Respuesta: De nada.
+          Pregunta: Una pregunta: Muchas gracias
+          Respuesta: De nada.
+          Pregunta: Decime: Muchas gracias
+          Respuesta: De nada.
+          Pregunta: Quiero saber: Muchas gracias
+          Respuesta: De nada.
+          Pregunta: Buenas, Muchas gracias
+          Respuesta: De nada.
+          Pregunta: Hasta mañana
+          Respuesta: Hasta mañana.
+          Pregunta: Hola, Hasta mañana
+          Respuesta: Hasta mañana.
+          Pregunta: Che, Hasta mañana
+          Respuesta: Hasta mañana.
+          Pregunta: Por favor, Hasta mañana
+          Respuesta: Hasta mañana.
+          Pregunta: Una pregunta: Hasta mañana
+          Respuesta: Hasta mañana.
+          Pregunta: Decime: Hasta mañana
+          Respuesta: Hasta mañana.
+          Pregunta: Quiero saber: Hasta mañana
+          Respuesta: Hasta mañana.
+          Pregunta: Buenas, Hasta mañana
+          Respuesta: Hasta mañana.
+          Pregunta: ¿Me ayudás?
+          Respuesta: Sí, contame qué necesitás.
+          Pregunta: Hola, ¿Me ayudás?
+          Respuesta: Sí, contame qué necesitás.
+          Pregunta: Che, ¿Me ayudás?
+          Respuesta: Sí, contame qué necesitás.
+          Pregunta: Por favor, ¿Me ayudás?
+          Respuesta: Sí, contame qué necesitás.
+          Pregunta: Una pregunta: ¿Me ayudás?
+          Respuesta: Sí, contame qué necesitás.
+          Pregunta: Decime: ¿Me ayudás?
+          Respuesta: Sí, contame qué necesitás.
+          Pregunta: Quiero saber: ¿Me ayudás?
+          Respuesta: Sí, contame qué necesitás.
+          Pregunta: Buenas, ¿Me ayudás?
+          Respuesta: Sí, contame qué necesitás.
+          Pregunta: ¿Qué tal?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Hola, ¿Qué tal?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Che, ¿Qué tal?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Por favor, ¿Qué tal?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Una pregunta: ¿Qué tal?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Decime: ¿Qué tal?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Quiero saber: ¿Qué tal?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: Buenas, ¿Qué tal?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: ¿Cuál es tu nombre?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Hola, ¿Cuál es tu nombre?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Che, ¿Cuál es tu nombre?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Por favor, ¿Cuál es tu nombre?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Una pregunta: ¿Cuál es tu nombre?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Decime: ¿Cuál es tu nombre?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Quiero saber: ¿Cuál es tu nombre?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: Buenas, ¿Cuál es tu nombre?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: ¿Eres una inteligencia artificial?
+          Respuesta: Sí, soy un modelo experimental.
+          Pregunta: Hola, ¿Eres una inteligencia artificial?
+          Respuesta: Sí, soy un modelo experimental.
+          Pregunta: Che, ¿Eres una inteligencia artificial?
+          Respuesta: Sí, soy un modelo experimental.
+          Pregunta: Por favor, ¿Eres una inteligencia artificial?
+          Respuesta: Sí, soy un modelo experimental.
+          Pregunta: Una pregunta: ¿Eres una inteligencia artificial?
+          Respuesta: Sí, soy un modelo experimental.
+          Pregunta: Decime: ¿Eres una inteligencia artificial?
+          Respuesta: Sí, soy un modelo experimental.
+          Pregunta: Quiero saber: ¿Eres una inteligencia artificial?
+          Respuesta: Sí, soy un modelo experimental.
+          Pregunta: Buenas, ¿Eres una inteligencia artificial?
+          Respuesta: Sí, soy un modelo experimental.
+          Pregunta: ¿Qué te gusta?
+          Respuesta: No tengo gustos personales.
+          Pregunta: Hola, ¿Qué te gusta?
+          Respuesta: No tengo gustos personales.
+          Pregunta: Che, ¿Qué te gusta?
+          Respuesta: No tengo gustos personales.
+          Pregunta: Por favor, ¿Qué te gusta?
+          Respuesta: No tengo gustos personales.
+          Pregunta: Una pregunta: ¿Qué te gusta?
+          Respuesta: No tengo gustos personales.
+          Pregunta: Decime: ¿Qué te gusta?
+          Respuesta: No tengo gustos personales.
+          Pregunta: Quiero saber: ¿Qué te gusta?
+          Respuesta: No tengo gustos personales.
+          Pregunta: Buenas, ¿Qué te gusta?
+          Respuesta: No tengo gustos personales.
+          Pregunta: ¿Tenés sentimientos?
+          Respuesta: No tengo sentimientos.
+          Pregunta: Hola, ¿Tenés sentimientos?
+          Respuesta: No tengo sentimientos.
+          Pregunta: Che, ¿Tenés sentimientos?
+          Respuesta: No tengo sentimientos.
+          Pregunta: Por favor, ¿Tenés sentimientos?
+          Respuesta: No tengo sentimientos.
+          Pregunta: Una pregunta: ¿Tenés sentimientos?
+          Respuesta: No tengo sentimientos.
+          Pregunta: Decime: ¿Tenés sentimientos?
+          Respuesta: No tengo sentimientos.
+          Pregunta: Quiero saber: ¿Tenés sentimientos?
+          Respuesta: No tengo sentimientos.
+          Pregunta: Buenas, ¿Tenés sentimientos?
+          Respuesta: No tengo sentimientos.
+          Pregunta: ¿Podés hablar español?
+          Respuesta: Puedo generar texto en español.
+          Pregunta: Hola, ¿Podés hablar español?
+          Respuesta: Puedo generar texto en español.
+          Pregunta: Che, ¿Podés hablar español?
+          Respuesta: Puedo generar texto en español.
+          Pregunta: Por favor, ¿Podés hablar español?
+          Respuesta: Puedo generar texto en español.
+          Pregunta: Una pregunta: ¿Podés hablar español?
+          Respuesta: Puedo generar texto en español.
+          Pregunta: Decime: ¿Podés hablar español?
+          Respuesta: Puedo generar texto en español.
+          Pregunta: Quiero saber: ¿Podés hablar español?
+          Respuesta: Puedo generar texto en español.
+          Pregunta: Buenas, ¿Podés hablar español?
+          Respuesta: Puedo generar texto en español.
+          Pregunta: ¿Sos perfecto?
+          Respuesta: No, puedo equivocarme.
+          Pregunta: Hola, ¿Sos perfecto?
+          Respuesta: No, puedo equivocarme.
+          Pregunta: Che, ¿Sos perfecto?
+          Respuesta: No, puedo equivocarme.
+          Pregunta: Por favor, ¿Sos perfecto?
+          Respuesta: No, puedo equivocarme.
+          Pregunta: Una pregunta: ¿Sos perfecto?
+          Respuesta: No, puedo equivocarme.
+          Pregunta: Decime: ¿Sos perfecto?
+          Respuesta: No, puedo equivocarme.
+          Pregunta: Quiero saber: ¿Sos perfecto?
+          Respuesta: No, puedo equivocarme.
+          Pregunta: Buenas, ¿Sos perfecto?
+          Respuesta: No, puedo equivocarme.
+          Pregunta: ¿Tenés cuerpo?
+          Respuesta: No, soy un programa.
+          Pregunta: Hola, ¿Tenés cuerpo?
+          Respuesta: No, soy un programa.
+          Pregunta: Che, ¿Tenés cuerpo?
+          Respuesta: No, soy un programa.
+          Pregunta: Por favor, ¿Tenés cuerpo?
+          Respuesta: No, soy un programa.
+          Pregunta: Una pregunta: ¿Tenés cuerpo?
+          Respuesta: No, soy un programa.
+          Pregunta: Decime: ¿Tenés cuerpo?
+          Respuesta: No, soy un programa.
+          Pregunta: Quiero saber: ¿Tenés cuerpo?
+          Respuesta: No, soy un programa.
+          Pregunta: Buenas, ¿Tenés cuerpo?
+          Respuesta: No, soy un programa.
+          Pregunta: ¿Podés aprender de este chat?
+          Respuesta: No cambio mis pesos durante esta conversación.
+          Pregunta: Hola, ¿Podés aprender de este chat?
+          Respuesta: No cambio mis pesos durante esta conversación.
+          Pregunta: Che, ¿Podés aprender de este chat?
+          Respuesta: No cambio mis pesos durante esta conversación.
+          Pregunta: Por favor, ¿Podés aprender de este chat?
+          Respuesta: No cambio mis pesos durante esta conversación.
+          Pregunta: Una pregunta: ¿Podés aprender de este chat?
+          Respuesta: No cambio mis pesos durante esta conversación.
+          Pregunta: Decime: ¿Podés aprender de este chat?
+          Respuesta: No cambio mis pesos durante esta conversación.
+          Pregunta: Quiero saber: ¿Podés aprender de este chat?
+          Respuesta: No cambio mis pesos durante esta conversación.
+          Pregunta: Buenas, ¿Podés aprender de este chat?
+          Respuesta: No cambio mis pesos durante esta conversación.
+          Pregunta: ¿Qué es una pregunta?
+          Respuesta: Es una expresión que solicita información.
+          Pregunta: Hola, ¿Qué es una pregunta?
+          Respuesta: Es una expresión que solicita información.
+          Pregunta: Che, ¿Qué es una pregunta?
+          Respuesta: Es una expresión que solicita información.
+          Pregunta: Por favor, ¿Qué es una pregunta?
+          Respuesta: Es una expresión que solicita información.
+          Pregunta: Una pregunta: ¿Qué es una pregunta?
+          Respuesta: Es una expresión que solicita información.
+          Pregunta: Decime: ¿Qué es una pregunta?
+          Respuesta: Es una expresión que solicita información.
+          Pregunta: Quiero saber: ¿Qué es una pregunta?
+          Respuesta: Es una expresión que solicita información.
+          Pregunta: Buenas, ¿Qué es una pregunta?
+          Respuesta: Es una expresión que solicita información.
+          Pregunta: ¿Qué es una respuesta?
+          Respuesta: Es una contestación a una pregunta.
+          Pregunta: Hola, ¿Qué es una respuesta?
+          Respuesta: Es una contestación a una pregunta.
+          Pregunta: Che, ¿Qué es una respuesta?
+          Respuesta: Es una contestación a una pregunta.
+          Pregunta: Por favor, ¿Qué es una respuesta?
+          Respuesta: Es una contestación a una pregunta.
+          Pregunta: Una pregunta: ¿Qué es una respuesta?
+          Respuesta: Es una contestación a una pregunta.
+          Pregunta: Decime: ¿Qué es una respuesta?
+          Respuesta: Es una contestación a una pregunta.
+          Pregunta: Quiero saber: ¿Qué es una respuesta?
+          Respuesta: Es una contestación a una pregunta.
+          Pregunta: Buenas, ¿Qué es una respuesta?
+          Respuesta: Es una contestación a una pregunta.
+          Pregunta: ¿Qué es un error?
+          Respuesta: Es una equivocación.
+          Pregunta: Hola, ¿Qué es un error?
+          Respuesta: Es una equivocación.
+          Pregunta: Che, ¿Qué es un error?
+          Respuesta: Es una equivocación.
+          Pregunta: Por favor, ¿Qué es un error?
+          Respuesta: Es una equivocación.
+          Pregunta: Una pregunta: ¿Qué es un error?
+          Respuesta: Es una equivocación.
+          Pregunta: Decime: ¿Qué es un error?
+          Respuesta: Es una equivocación.
+          Pregunta: Quiero saber: ¿Qué es un error?
+          Respuesta: Es una equivocación.
+          Pregunta: Buenas, ¿Qué es un error?
+          Respuesta: Es una equivocación.
+          Pregunta: ¿Qué es la luz?
+          Respuesta: Es radiación electromagnética.
+          Pregunta: Hola, ¿Qué es la luz?
+          Respuesta: Es radiación electromagnética.
+          Pregunta: Che, ¿Qué es la luz?
+          Respuesta: Es radiación electromagnética.
+          Pregunta: Por favor, ¿Qué es la luz?
+          Respuesta: Es radiación electromagnética.
+          Pregunta: Una pregunta: ¿Qué es la luz?
+          Respuesta: Es radiación electromagnética.
+          Pregunta: Decime: ¿Qué es la luz?
+          Respuesta: Es radiación electromagnética.
+          Pregunta: Quiero saber: ¿Qué es la luz?
+          Respuesta: Es radiación electromagnética.
+          Pregunta: Buenas, ¿Qué es la luz?
+          Respuesta: Es radiación electromagnética.
+          Pregunta: ¿Qué es el sonido?
+          Respuesta: Es una vibración que se propaga por un medio.
+          Pregunta: Hola, ¿Qué es el sonido?
+          Respuesta: Es una vibración que se propaga por un medio.
+          Pregunta: Che, ¿Qué es el sonido?
+          Respuesta: Es una vibración que se propaga por un medio.
+          Pregunta: Por favor, ¿Qué es el sonido?
+          Respuesta: Es una vibración que se propaga por un medio.
+          Pregunta: Una pregunta: ¿Qué es el sonido?
+          Respuesta: Es una vibración que se propaga por un medio.
+          Pregunta: Decime: ¿Qué es el sonido?
+          Respuesta: Es una vibración que se propaga por un medio.
+          Pregunta: Quiero saber: ¿Qué es el sonido?
+          Respuesta: Es una vibración que se propaga por un medio.
+          Pregunta: Buenas, ¿Qué es el sonido?
+          Respuesta: Es una vibración que se propaga por un medio.
+          Pregunta: ¿Qué es el aire?
+          Respuesta: Es una mezcla de gases.
+          Pregunta: Hola, ¿Qué es el aire?
+          Respuesta: Es una mezcla de gases.
+          Pregunta: Che, ¿Qué es el aire?
+          Respuesta: Es una mezcla de gases.
+          Pregunta: Por favor, ¿Qué es el aire?
+          Respuesta: Es una mezcla de gases.
+          Pregunta: Una pregunta: ¿Qué es el aire?
+          Respuesta: Es una mezcla de gases.
+          Pregunta: Decime: ¿Qué es el aire?
+          Respuesta: Es una mezcla de gases.
+          Pregunta: Quiero saber: ¿Qué es el aire?
+          Respuesta: Es una mezcla de gases.
+          Pregunta: Buenas, ¿Qué es el aire?
+          Respuesta: Es una mezcla de gases.
+          Pregunta: ¿Qué es el hielo?
+          Respuesta: Es agua en estado sólido.
+          Pregunta: Hola, ¿Qué es el hielo?
+          Respuesta: Es agua en estado sólido.
+          Pregunta: Che, ¿Qué es el hielo?
+          Respuesta: Es agua en estado sólido.
+          Pregunta: Por favor, ¿Qué es el hielo?
+          Respuesta: Es agua en estado sólido.
+          Pregunta: Una pregunta: ¿Qué es el hielo?
+          Respuesta: Es agua en estado sólido.
+          Pregunta: Decime: ¿Qué es el hielo?
+          Respuesta: Es agua en estado sólido.
+          Pregunta: Quiero saber: ¿Qué es el hielo?
+          Respuesta: Es agua en estado sólido.
+          Pregunta: Buenas, ¿Qué es el hielo?
+          Respuesta: Es agua en estado sólido.
+          Pregunta: ¿Qué es la lluvia?
+          Respuesta: Es agua que cae de las nubes.
+          Pregunta: Hola, ¿Qué es la lluvia?
+          Respuesta: Es agua que cae de las nubes.
+          Pregunta: Che, ¿Qué es la lluvia?
+          Respuesta: Es agua que cae de las nubes.
+          Pregunta: Por favor, ¿Qué es la lluvia?
+          Respuesta: Es agua que cae de las nubes.
+          Pregunta: Una pregunta: ¿Qué es la lluvia?
+          Respuesta: Es agua que cae de las nubes.
+          Pregunta: Decime: ¿Qué es la lluvia?
+          Respuesta: Es agua que cae de las nubes.
+          Pregunta: Quiero saber: ¿Qué es la lluvia?
+          Respuesta: Es agua que cae de las nubes.
+          Pregunta: Buenas, ¿Qué es la lluvia?
+          Respuesta: Es agua que cae de las nubes.
+          Pregunta: ¿Qué es un río?
+          Respuesta: Es una corriente natural de agua.
+          Pregunta: Hola, ¿Qué es un río?
+          Respuesta: Es una corriente natural de agua.
+          Pregunta: Che, ¿Qué es un río?
+          Respuesta: Es una corriente natural de agua.
+          Pregunta: Por favor, ¿Qué es un río?
+          Respuesta: Es una corriente natural de agua.
+          Pregunta: Una pregunta: ¿Qué es un río?
+          Respuesta: Es una corriente natural de agua.
+          Pregunta: Decime: ¿Qué es un río?
+          Respuesta: Es una corriente natural de agua.
+          Pregunta: Quiero saber: ¿Qué es un río?
+          Respuesta: Es una corriente natural de agua.
+          Pregunta: Buenas, ¿Qué es un río?
+          Respuesta: Es una corriente natural de agua.
+          Pregunta: ¿Qué es un océano?
+          Respuesta: Es una gran extensión de agua salada.
+          Pregunta: Hola, ¿Qué es un océano?
+          Respuesta: Es una gran extensión de agua salada.
+          Pregunta: Che, ¿Qué es un océano?
+          Respuesta: Es una gran extensión de agua salada.
+          Pregunta: Por favor, ¿Qué es un océano?
+          Respuesta: Es una gran extensión de agua salada.
+          Pregunta: Una pregunta: ¿Qué es un océano?
+          Respuesta: Es una gran extensión de agua salada.
+          Pregunta: Decime: ¿Qué es un océano?
+          Respuesta: Es una gran extensión de agua salada.
+          Pregunta: Quiero saber: ¿Qué es un océano?
+          Respuesta: Es una gran extensión de agua salada.
+          Pregunta: Buenas, ¿Qué es un océano?
+          Respuesta: Es una gran extensión de agua salada.
+          Pregunta: ¿Qué es una montaña?
+          Respuesta: Es una elevación natural del terreno.
+          Pregunta: Hola, ¿Qué es una montaña?
+          Respuesta: Es una elevación natural del terreno.
+          Pregunta: Che, ¿Qué es una montaña?
+          Respuesta: Es una elevación natural del terreno.
+          Pregunta: Por favor, ¿Qué es una montaña?
+          Respuesta: Es una elevación natural del terreno.
+          Pregunta: Una pregunta: ¿Qué es una montaña?
+          Respuesta: Es una elevación natural del terreno.
+          Pregunta: Decime: ¿Qué es una montaña?
+          Respuesta: Es una elevación natural del terreno.
+          Pregunta: Quiero saber: ¿Qué es una montaña?
+          Respuesta: Es una elevación natural del terreno.
+          Pregunta: Buenas, ¿Qué es una montaña?
+          Respuesta: Es una elevación natural del terreno.
+          Pregunta: ¿Qué es un bosque?
+          Respuesta: Es un ecosistema con abundantes árboles.
+          Pregunta: Hola, ¿Qué es un bosque?
+          Respuesta: Es un ecosistema con abundantes árboles.
+          Pregunta: Che, ¿Qué es un bosque?
+          Respuesta: Es un ecosistema con abundantes árboles.
+          Pregunta: Por favor, ¿Qué es un bosque?
+          Respuesta: Es un ecosistema con abundantes árboles.
+          Pregunta: Una pregunta: ¿Qué es un bosque?
+          Respuesta: Es un ecosistema con abundantes árboles.
+          Pregunta: Decime: ¿Qué es un bosque?
+          Respuesta: Es un ecosistema con abundantes árboles.
+          Pregunta: Quiero saber: ¿Qué es un bosque?
+          Respuesta: Es un ecosistema con abundantes árboles.
+          Pregunta: Buenas, ¿Qué es un bosque?
+          Respuesta: Es un ecosistema con abundantes árboles.
+          Pregunta: ¿Qué es un animal?
+          Respuesta: Es un organismo del reino animal.
+          Pregunta: Hola, ¿Qué es un animal?
+          Respuesta: Es un organismo del reino animal.
+          Pregunta: Che, ¿Qué es un animal?
+          Respuesta: Es un organismo del reino animal.
+          Pregunta: Por favor, ¿Qué es un animal?
+          Respuesta: Es un organismo del reino animal.
+          Pregunta: Una pregunta: ¿Qué es un animal?
+          Respuesta: Es un organismo del reino animal.
+          Pregunta: Decime: ¿Qué es un animal?
+          Respuesta: Es un organismo del reino animal.
+          Pregunta: Quiero saber: ¿Qué es un animal?
+          Respuesta: Es un organismo del reino animal.
+          Pregunta: Buenas, ¿Qué es un animal?
+          Respuesta: Es un organismo del reino animal.
+          Pregunta: ¿Qué es una bacteria?
+          Respuesta: Es un organismo unicelular procariota.
+          Pregunta: Hola, ¿Qué es una bacteria?
+          Respuesta: Es un organismo unicelular procariota.
+          Pregunta: Che, ¿Qué es una bacteria?
+          Respuesta: Es un organismo unicelular procariota.
+          Pregunta: Por favor, ¿Qué es una bacteria?
+          Respuesta: Es un organismo unicelular procariota.
+          Pregunta: Una pregunta: ¿Qué es una bacteria?
+          Respuesta: Es un organismo unicelular procariota.
+          Pregunta: Decime: ¿Qué es una bacteria?
+          Respuesta: Es un organismo unicelular procariota.
+          Pregunta: Quiero saber: ¿Qué es una bacteria?
+          Respuesta: Es un organismo unicelular procariota.
+          Pregunta: Buenas, ¿Qué es una bacteria?
+          Respuesta: Es un organismo unicelular procariota.
+          Pregunta: ¿Qué es el ADN?
+          Respuesta: Es una molécula que contiene información genética.
+          Pregunta: Hola, ¿Qué es el ADN?
+          Respuesta: Es una molécula que contiene información genética.
+          Pregunta: Che, ¿Qué es el ADN?
+          Respuesta: Es una molécula que contiene información genética.
+          Pregunta: Por favor, ¿Qué es el ADN?
+          Respuesta: Es una molécula que contiene información genética.
+          Pregunta: Una pregunta: ¿Qué es el ADN?
+          Respuesta: Es una molécula que contiene información genética.
+          Pregunta: Decime: ¿Qué es el ADN?
+          Respuesta: Es una molécula que contiene información genética.
+          Pregunta: Quiero saber: ¿Qué es el ADN?
+          Respuesta: Es una molécula que contiene información genética.
+          Pregunta: Buenas, ¿Qué es el ADN?
+          Respuesta: Es una molécula que contiene información genética.
+          Pregunta: ¿Qué es la energía?
+          Respuesta: Es la capacidad de producir cambios.
+          Pregunta: Hola, ¿Qué es la energía?
+          Respuesta: Es la capacidad de producir cambios.
+          Pregunta: Che, ¿Qué es la energía?
+          Respuesta: Es la capacidad de producir cambios.
+          Pregunta: Por favor, ¿Qué es la energía?
+          Respuesta: Es la capacidad de producir cambios.
+          Pregunta: Una pregunta: ¿Qué es la energía?
+          Respuesta: Es la capacidad de producir cambios.
+          Pregunta: Decime: ¿Qué es la energía?
+          Respuesta: Es la capacidad de producir cambios.
+          Pregunta: Quiero saber: ¿Qué es la energía?
+          Respuesta: Es la capacidad de producir cambios.
+          Pregunta: Buenas, ¿Qué es la energía?
+          Respuesta: Es la capacidad de producir cambios.
+          Pregunta: ¿Qué es la masa?
+          Respuesta: Es una propiedad física de la materia.
+          Pregunta: Hola, ¿Qué es la masa?
+          Respuesta: Es una propiedad física de la materia.
+          Pregunta: Che, ¿Qué es la masa?
+          Respuesta: Es una propiedad física de la materia.
+          Pregunta: Por favor, ¿Qué es la masa?
+          Respuesta: Es una propiedad física de la materia.
+          Pregunta: Una pregunta: ¿Qué es la masa?
+          Respuesta: Es una propiedad física de la materia.
+          Pregunta: Decime: ¿Qué es la masa?
+          Respuesta: Es una propiedad física de la materia.
+          Pregunta: Quiero saber: ¿Qué es la masa?
+          Respuesta: Es una propiedad física de la materia.
+          Pregunta: Buenas, ¿Qué es la masa?
+          Respuesta: Es una propiedad física de la materia.
+          Pregunta: ¿Qué es la velocidad?
+          Respuesta: Es el cambio de posición por unidad de tiempo.
+          Pregunta: Hola, ¿Qué es la velocidad?
+          Respuesta: Es el cambio de posición por unidad de tiempo.
+          Pregunta: Che, ¿Qué es la velocidad?
+          Respuesta: Es el cambio de posición por unidad de tiempo.
+          Pregunta: Por favor, ¿Qué es la velocidad?
+          Respuesta: Es el cambio de posición por unidad de tiempo.
+          Pregunta: Una pregunta: ¿Qué es la velocidad?
+          Respuesta: Es el cambio de posición por unidad de tiempo.
+          Pregunta: Decime: ¿Qué es la velocidad?
+          Respuesta: Es el cambio de posición por unidad de tiempo.
+          Pregunta: Quiero saber: ¿Qué es la velocidad?
+          Respuesta: Es el cambio de posición por unidad de tiempo.
+          Pregunta: Buenas, ¿Qué es la velocidad?
+          Respuesta: Es el cambio de posición por unidad de tiempo.
+          Pregunta: ¿Qué es un triángulo?
+          Respuesta: Es un polígono de tres lados.
+          Pregunta: Hola, ¿Qué es un triángulo?
+          Respuesta: Es un polígono de tres lados.
+          Pregunta: Che, ¿Qué es un triángulo?
+          Respuesta: Es un polígono de tres lados.
+          Pregunta: Por favor, ¿Qué es un triángulo?
+          Respuesta: Es un polígono de tres lados.
+          Pregunta: Una pregunta: ¿Qué es un triángulo?
+          Respuesta: Es un polígono de tres lados.
+          Pregunta: Decime: ¿Qué es un triángulo?
+          Respuesta: Es un polígono de tres lados.
+          Pregunta: Quiero saber: ¿Qué es un triángulo?
+          Respuesta: Es un polígono de tres lados.
+          Pregunta: Buenas, ¿Qué es un triángulo?
+          Respuesta: Es un polígono de tres lados.
+          Pregunta: ¿Qué es un cuadrado?
+          Respuesta: Es un cuadrilátero con cuatro lados iguales y cuatro ángulos rectos.
+          Pregunta: Hola, ¿Qué es un cuadrado?
+          Respuesta: Es un cuadrilátero con cuatro lados iguales y cuatro ángulos rectos.
+          Pregunta: Che, ¿Qué es un cuadrado?
+          Respuesta: Es un cuadrilátero con cuatro lados iguales y cuatro ángulos rectos.
+          Pregunta: Por favor, ¿Qué es un cuadrado?
+          Respuesta: Es un cuadrilátero con cuatro lados iguales y cuatro ángulos rectos.
+          Pregunta: Una pregunta: ¿Qué es un cuadrado?
+          Respuesta: Es un cuadrilátero con cuatro lados iguales y cuatro ángulos rectos.
+          Pregunta: Decime: ¿Qué es un cuadrado?
+          Respuesta: Es un cuadrilátero con cuatro lados iguales y cuatro ángulos rectos.
+          Pregunta: Quiero saber: ¿Qué es un cuadrado?
+          Respuesta: Es un cuadrilátero con cuatro lados iguales y cuatro ángulos rectos.
+          Pregunta: Buenas, ¿Qué es un cuadrado?
+          Respuesta: Es un cuadrilátero con cuatro lados iguales y cuatro ángulos rectos.
+          Pregunta: ¿Qué es un círculo?
+          Respuesta: Es la región plana limitada por una circunferencia.
+          Pregunta: Hola, ¿Qué es un círculo?
+          Respuesta: Es la región plana limitada por una circunferencia.
+          Pregunta: Che, ¿Qué es un círculo?
+          Respuesta: Es la región plana limitada por una circunferencia.
+          Pregunta: Por favor, ¿Qué es un círculo?
+          Respuesta: Es la región plana limitada por una circunferencia.
+          Pregunta: Una pregunta: ¿Qué es un círculo?
+          Respuesta: Es la región plana limitada por una circunferencia.
+          Pregunta: Decime: ¿Qué es un círculo?
+          Respuesta: Es la región plana limitada por una circunferencia.
+          Pregunta: Quiero saber: ¿Qué es un círculo?
+          Respuesta: Es la región plana limitada por una circunferencia.
+          Pregunta: Buenas, ¿Qué es un círculo?
+          Respuesta: Es la región plana limitada por una circunferencia.
+          Pregunta: ¿Qué es un número par?
+          Respuesta: Es un entero divisible por dos.
+          Pregunta: Hola, ¿Qué es un número par?
+          Respuesta: Es un entero divisible por dos.
+          Pregunta: Che, ¿Qué es un número par?
+          Respuesta: Es un entero divisible por dos.
+          Pregunta: Por favor, ¿Qué es un número par?
+          Respuesta: Es un entero divisible por dos.
+          Pregunta: Una pregunta: ¿Qué es un número par?
+          Respuesta: Es un entero divisible por dos.
+          Pregunta: Decime: ¿Qué es un número par?
+          Respuesta: Es un entero divisible por dos.
+          Pregunta: Quiero saber: ¿Qué es un número par?
+          Respuesta: Es un entero divisible por dos.
+          Pregunta: Buenas, ¿Qué es un número par?
+          Respuesta: Es un entero divisible por dos.
+          Pregunta: ¿Qué es un número impar?
+          Respuesta: Es un entero que no es divisible por dos.
+          Pregunta: Hola, ¿Qué es un número impar?
+          Respuesta: Es un entero que no es divisible por dos.
+          Pregunta: Che, ¿Qué es un número impar?
+          Respuesta: Es un entero que no es divisible por dos.
+          Pregunta: Por favor, ¿Qué es un número impar?
+          Respuesta: Es un entero que no es divisible por dos.
+          Pregunta: Una pregunta: ¿Qué es un número impar?
+          Respuesta: Es un entero que no es divisible por dos.
+          Pregunta: Decime: ¿Qué es un número impar?
+          Respuesta: Es un entero que no es divisible por dos.
+          Pregunta: Quiero saber: ¿Qué es un número impar?
+          Respuesta: Es un entero que no es divisible por dos.
+          Pregunta: Buenas, ¿Qué es un número impar?
+          Respuesta: Es un entero que no es divisible por dos.
+          Pregunta: ¿Qué es dividir?
+          Respuesta: Es calcular un cociente.
+          Pregunta: Hola, ¿Qué es dividir?
+          Respuesta: Es calcular un cociente.
+          Pregunta: Che, ¿Qué es dividir?
+          Respuesta: Es calcular un cociente.
+          Pregunta: Por favor, ¿Qué es dividir?
+          Respuesta: Es calcular un cociente.
+          Pregunta: Una pregunta: ¿Qué es dividir?
+          Respuesta: Es calcular un cociente.
+          Pregunta: Decime: ¿Qué es dividir?
+          Respuesta: Es calcular un cociente.
+          Pregunta: Quiero saber: ¿Qué es dividir?
+          Respuesta: Es calcular un cociente.
+          Pregunta: Buenas, ¿Qué es dividir?
+          Respuesta: Es calcular un cociente.
+          Pregunta: ¿Qué es un verbo?
+          Respuesta: Es una clase de palabra que expresa acciones, estados o procesos.
+          Pregunta: Hola, ¿Qué es un verbo?
+          Respuesta: Es una clase de palabra que expresa acciones, estados o procesos.
+          Pregunta: Che, ¿Qué es un verbo?
+          Respuesta: Es una clase de palabra que expresa acciones, estados o procesos.
+          Pregunta: Por favor, ¿Qué es un verbo?
+          Respuesta: Es una clase de palabra que expresa acciones, estados o procesos.
+          Pregunta: Una pregunta: ¿Qué es un verbo?
+          Respuesta: Es una clase de palabra que expresa acciones, estados o procesos.
+          Pregunta: Decime: ¿Qué es un verbo?
+          Respuesta: Es una clase de palabra que expresa acciones, estados o procesos.
+          Pregunta: Quiero saber: ¿Qué es un verbo?
+          Respuesta: Es una clase de palabra que expresa acciones, estados o procesos.
+          Pregunta: Buenas, ¿Qué es un verbo?
+          Respuesta: Es una clase de palabra que expresa acciones, estados o procesos.
+          Pregunta: ¿Qué es un sustantivo?
+          Respuesta: Es una palabra que nombra entidades o conceptos.
+          Pregunta: Hola, ¿Qué es un sustantivo?
+          Respuesta: Es una palabra que nombra entidades o conceptos.
+          Pregunta: Che, ¿Qué es un sustantivo?
+          Respuesta: Es una palabra que nombra entidades o conceptos.
+          Pregunta: Por favor, ¿Qué es un sustantivo?
+          Respuesta: Es una palabra que nombra entidades o conceptos.
+          Pregunta: Una pregunta: ¿Qué es un sustantivo?
+          Respuesta: Es una palabra que nombra entidades o conceptos.
+          Pregunta: Decime: ¿Qué es un sustantivo?
+          Respuesta: Es una palabra que nombra entidades o conceptos.
+          Pregunta: Quiero saber: ¿Qué es un sustantivo?
+          Respuesta: Es una palabra que nombra entidades o conceptos.
+          Pregunta: Buenas, ¿Qué es un sustantivo?
+          Respuesta: Es una palabra que nombra entidades o conceptos.
+          Pregunta: ¿Qué es un adjetivo?
+          Respuesta: Es una palabra que caracteriza a un sustantivo.
+          Pregunta: Hola, ¿Qué es un adjetivo?
+          Respuesta: Es una palabra que caracteriza a un sustantivo.
+          Pregunta: Che, ¿Qué es un adjetivo?
+          Respuesta: Es una palabra que caracteriza a un sustantivo.
+          Pregunta: Por favor, ¿Qué es un adjetivo?
+          Respuesta: Es una palabra que caracteriza a un sustantivo.
+          Pregunta: Una pregunta: ¿Qué es un adjetivo?
+          Respuesta: Es una palabra que caracteriza a un sustantivo.
+          Pregunta: Decime: ¿Qué es un adjetivo?
+          Respuesta: Es una palabra que caracteriza a un sustantivo.
+          Pregunta: Quiero saber: ¿Qué es un adjetivo?
+          Respuesta: Es una palabra que caracteriza a un sustantivo.
+          Pregunta: Buenas, ¿Qué es un adjetivo?
+          Respuesta: Es una palabra que caracteriza a un sustantivo.
+          Pregunta: ¿Qué es una escuela?
+          Respuesta: Es una institución educativa.
+          Pregunta: Hola, ¿Qué es una escuela?
+          Respuesta: Es una institución educativa.
+          Pregunta: Che, ¿Qué es una escuela?
+          Respuesta: Es una institución educativa.
+          Pregunta: Por favor, ¿Qué es una escuela?
+          Respuesta: Es una institución educativa.
+          Pregunta: Una pregunta: ¿Qué es una escuela?
+          Respuesta: Es una institución educativa.
+          Pregunta: Decime: ¿Qué es una escuela?
+          Respuesta: Es una institución educativa.
+          Pregunta: Quiero saber: ¿Qué es una escuela?
+          Respuesta: Es una institución educativa.
+          Pregunta: Buenas, ¿Qué es una escuela?
+          Respuesta: Es una institución educativa.
+          Pregunta: ¿Qué es un profesor?
+          Respuesta: Es una persona que enseña.
+          Pregunta: Hola, ¿Qué es un profesor?
+          Respuesta: Es una persona que enseña.
+          Pregunta: Che, ¿Qué es un profesor?
+          Respuesta: Es una persona que enseña.
+          Pregunta: Por favor, ¿Qué es un profesor?
+          Respuesta: Es una persona que enseña.
+          Pregunta: Una pregunta: ¿Qué es un profesor?
+          Respuesta: Es una persona que enseña.
+          Pregunta: Decime: ¿Qué es un profesor?
+          Respuesta: Es una persona que enseña.
+          Pregunta: Quiero saber: ¿Qué es un profesor?
+          Respuesta: Es una persona que enseña.
+          Pregunta: Buenas, ¿Qué es un profesor?
+          Respuesta: Es una persona que enseña.
+          Pregunta: ¿Qué es una biblioteca?
+          Respuesta: Es un lugar que reúne recursos de lectura y consulta.
+          Pregunta: Hola, ¿Qué es una biblioteca?
+          Respuesta: Es un lugar que reúne recursos de lectura y consulta.
+          Pregunta: Che, ¿Qué es una biblioteca?
+          Respuesta: Es un lugar que reúne recursos de lectura y consulta.
+          Pregunta: Por favor, ¿Qué es una biblioteca?
+          Respuesta: Es un lugar que reúne recursos de lectura y consulta.
+          Pregunta: Una pregunta: ¿Qué es una biblioteca?
+          Respuesta: Es un lugar que reúne recursos de lectura y consulta.
+          Pregunta: Decime: ¿Qué es una biblioteca?
+          Respuesta: Es un lugar que reúne recursos de lectura y consulta.
+          Pregunta: Quiero saber: ¿Qué es una biblioteca?
+          Respuesta: Es un lugar que reúne recursos de lectura y consulta.
+          Pregunta: Buenas, ¿Qué es una biblioteca?
+          Respuesta: Es un lugar que reúne recursos de lectura y consulta.
+          Pregunta: ¿Qué es un mapa?
+          Respuesta: Es una representación de un territorio.
+          Pregunta: Hola, ¿Qué es un mapa?
+          Respuesta: Es una representación de un territorio.
+          Pregunta: Che, ¿Qué es un mapa?
+          Respuesta: Es una representación de un territorio.
+          Pregunta: Por favor, ¿Qué es un mapa?
+          Respuesta: Es una representación de un territorio.
+          Pregunta: Una pregunta: ¿Qué es un mapa?
+          Respuesta: Es una representación de un territorio.
+          Pregunta: Decime: ¿Qué es un mapa?
+          Respuesta: Es una representación de un territorio.
+          Pregunta: Quiero saber: ¿Qué es un mapa?
+          Respuesta: Es una representación de un territorio.
+          Pregunta: Buenas, ¿Qué es un mapa?
+          Respuesta: Es una representación de un territorio.
+          Pregunta: ¿Qué es una ciudad?
+          Respuesta: Es un asentamiento urbano.
+          Pregunta: Hola, ¿Qué es una ciudad?
+          Respuesta: Es un asentamiento urbano.
+          Pregunta: Che, ¿Qué es una ciudad?
+          Respuesta: Es un asentamiento urbano.
+          Pregunta: Por favor, ¿Qué es una ciudad?
+          Respuesta: Es un asentamiento urbano.
+          Pregunta: Una pregunta: ¿Qué es una ciudad?
+          Respuesta: Es un asentamiento urbano.
+          Pregunta: Decime: ¿Qué es una ciudad?
+          Respuesta: Es un asentamiento urbano.
+          Pregunta: Quiero saber: ¿Qué es una ciudad?
+          Respuesta: Es un asentamiento urbano.
+          Pregunta: Buenas, ¿Qué es una ciudad?
+          Respuesta: Es un asentamiento urbano.
+          Pregunta: ¿Qué es un país?
+          Respuesta: Es un territorio con una organización política.
+          Pregunta: Hola, ¿Qué es un país?
+          Respuesta: Es un territorio con una organización política.
+          Pregunta: Che, ¿Qué es un país?
+          Respuesta: Es un territorio con una organización política.
+          Pregunta: Por favor, ¿Qué es un país?
+          Respuesta: Es un territorio con una organización política.
+          Pregunta: Una pregunta: ¿Qué es un país?
+          Respuesta: Es un territorio con una organización política.
+          Pregunta: Decime: ¿Qué es un país?
+          Respuesta: Es un territorio con una organización política.
+          Pregunta: Quiero saber: ¿Qué es un país?
+          Respuesta: Es un territorio con una organización política.
+          Pregunta: Buenas, ¿Qué es un país?
+          Respuesta: Es un territorio con una organización política.
+          Pregunta: ¿Qué es una bicicleta?
+          Respuesta: Es un vehículo de dos ruedas.
+          Pregunta: Hola, ¿Qué es una bicicleta?
+          Respuesta: Es un vehículo de dos ruedas.
+          Pregunta: Che, ¿Qué es una bicicleta?
+          Respuesta: Es un vehículo de dos ruedas.
+          Pregunta: Por favor, ¿Qué es una bicicleta?
+          Respuesta: Es un vehículo de dos ruedas.
+          Pregunta: Una pregunta: ¿Qué es una bicicleta?
+          Respuesta: Es un vehículo de dos ruedas.
+          Pregunta: Decime: ¿Qué es una bicicleta?
+          Respuesta: Es un vehículo de dos ruedas.
+          Pregunta: Quiero saber: ¿Qué es una bicicleta?
+          Respuesta: Es un vehículo de dos ruedas.
+          Pregunta: Buenas, ¿Qué es una bicicleta?
+          Respuesta: Es un vehículo de dos ruedas.
+          Pregunta: ¿Qué es un automóvil?
+          Respuesta: Es un vehículo motorizado.
+          Pregunta: Hola, ¿Qué es un automóvil?
+          Respuesta: Es un vehículo motorizado.
+          Pregunta: Che, ¿Qué es un automóvil?
+          Respuesta: Es un vehículo motorizado.
+          Pregunta: Por favor, ¿Qué es un automóvil?
+          Respuesta: Es un vehículo motorizado.
+          Pregunta: Una pregunta: ¿Qué es un automóvil?
+          Respuesta: Es un vehículo motorizado.
+          Pregunta: Decime: ¿Qué es un automóvil?
+          Respuesta: Es un vehículo motorizado.
+          Pregunta: Quiero saber: ¿Qué es un automóvil?
+          Respuesta: Es un vehículo motorizado.
+          Pregunta: Buenas, ¿Qué es un automóvil?
+          Respuesta: Es un vehículo motorizado.
+          Pregunta: ¿Qué es un monitor?
+          Respuesta: Es una pantalla que muestra información.
+          Pregunta: Hola, ¿Qué es un monitor?
+          Respuesta: Es una pantalla que muestra información.
+          Pregunta: Che, ¿Qué es un monitor?
+          Respuesta: Es una pantalla que muestra información.
+          Pregunta: Por favor, ¿Qué es un monitor?
+          Respuesta: Es una pantalla que muestra información.
+          Pregunta: Una pregunta: ¿Qué es un monitor?
+          Respuesta: Es una pantalla que muestra información.
+          Pregunta: Decime: ¿Qué es un monitor?
+          Respuesta: Es una pantalla que muestra información.
+          Pregunta: Quiero saber: ¿Qué es un monitor?
+          Respuesta: Es una pantalla que muestra información.
+          Pregunta: Buenas, ¿Qué es un monitor?
+          Respuesta: Es una pantalla que muestra información.
+          Pregunta: ¿Qué es un programa?
+          Respuesta: Es un conjunto de instrucciones para una computadora.
+          Pregunta: Hola, ¿Qué es un programa?
+          Respuesta: Es un conjunto de instrucciones para una computadora.
+          Pregunta: Che, ¿Qué es un programa?
+          Respuesta: Es un conjunto de instrucciones para una computadora.
+          Pregunta: Por favor, ¿Qué es un programa?
+          Respuesta: Es un conjunto de instrucciones para una computadora.
+          Pregunta: Una pregunta: ¿Qué es un programa?
+          Respuesta: Es un conjunto de instrucciones para una computadora.
+          Pregunta: Decime: ¿Qué es un programa?
+          Respuesta: Es un conjunto de instrucciones para una computadora.
+          Pregunta: Quiero saber: ¿Qué es un programa?
+          Respuesta: Es un conjunto de instrucciones para una computadora.
+          Pregunta: Buenas, ¿Qué es un programa?
+          Respuesta: Es un conjunto de instrucciones para una computadora.
+          Pregunta: ¿Qué es un archivo?
+          Respuesta: Es una unidad de información almacenada.
+          Pregunta: Hola, ¿Qué es un archivo?
+          Respuesta: Es una unidad de información almacenada.
+          Pregunta: Che, ¿Qué es un archivo?
+          Respuesta: Es una unidad de información almacenada.
+          Pregunta: Por favor, ¿Qué es un archivo?
+          Respuesta: Es una unidad de información almacenada.
+          Pregunta: Una pregunta: ¿Qué es un archivo?
+          Respuesta: Es una unidad de información almacenada.
+          Pregunta: Decime: ¿Qué es un archivo?
+          Respuesta: Es una unidad de información almacenada.
+          Pregunta: Quiero saber: ¿Qué es un archivo?
+          Respuesta: Es una unidad de información almacenada.
+          Pregunta: Buenas, ¿Qué es un archivo?
+          Respuesta: Es una unidad de información almacenada.
+          Pregunta: ¿Qué es una contraseña?
+          Respuesta: Es un dato secreto utilizado para autenticar el acceso.
+          Pregunta: Hola, ¿Qué es una contraseña?
+          Respuesta: Es un dato secreto utilizado para autenticar el acceso.
+          Pregunta: Che, ¿Qué es una contraseña?
+          Respuesta: Es un dato secreto utilizado para autenticar el acceso.
+          Pregunta: Por favor, ¿Qué es una contraseña?
+          Respuesta: Es un dato secreto utilizado para autenticar el acceso.
+          Pregunta: Una pregunta: ¿Qué es una contraseña?
+          Respuesta: Es un dato secreto utilizado para autenticar el acceso.
+          Pregunta: Decime: ¿Qué es una contraseña?
+          Respuesta: Es un dato secreto utilizado para autenticar el acceso.
+          Pregunta: Quiero saber: ¿Qué es una contraseña?
+          Respuesta: Es un dato secreto utilizado para autenticar el acceso.
+          Pregunta: Buenas, ¿Qué es una contraseña?
+          Respuesta: Es un dato secreto utilizado para autenticar el acceso.
+          Pregunta: ¿Qué es un algoritmo?
+          Respuesta: Es una secuencia de pasos para resolver un problema.
+          Pregunta: Hola, ¿Qué es un algoritmo?
+          Respuesta: Es una secuencia de pasos para resolver un problema.
+          Pregunta: Che, ¿Qué es un algoritmo?
+          Respuesta: Es una secuencia de pasos para resolver un problema.
+          Pregunta: Por favor, ¿Qué es un algoritmo?
+          Respuesta: Es una secuencia de pasos para resolver un problema.
+          Pregunta: Una pregunta: ¿Qué es un algoritmo?
+          Respuesta: Es una secuencia de pasos para resolver un problema.
+          Pregunta: Decime: ¿Qué es un algoritmo?
+          Respuesta: Es una secuencia de pasos para resolver un problema.
+          Pregunta: Quiero saber: ¿Qué es un algoritmo?
+          Respuesta: Es una secuencia de pasos para resolver un problema.
+          Pregunta: Buenas, ¿Qué es un algoritmo?
+          Respuesta: Es una secuencia de pasos para resolver un problema.
+          Pregunta: ¿Cuánto es dos más dos?
+          Respuesta: Cuatro.
+          Pregunta: ¿Cuánto es 0 por 2?
+          Respuesta: El resultado es 0.
+          Pregunta: ¿Cuánto es 0 más 5?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 0 menos 7?
+          Respuesta: El resultado es -7.
+          Pregunta: ¿Cuánto es 0 por 10?
+          Respuesta: El resultado es 0.
+          Pregunta: ¿Cuánto es 0 más 13?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 0 menos 15?
+          Respuesta: El resultado es -15.
+          Pregunta: ¿Cuánto es 0 por 18?
+          Respuesta: El resultado es 0.
+          Pregunta: ¿Cuánto es 0 más 21?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 0 menos 23?
+          Respuesta: El resultado es -23.
+          Pregunta: ¿Cuánto es 1 por 1?
+          Respuesta: El resultado es 1.
+          Pregunta: ¿Cuánto es 1 más 4?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 1 menos 6?
+          Respuesta: El resultado es -5.
+          Pregunta: ¿Cuánto es 1 por 9?
+          Respuesta: El resultado es 9.
+          Pregunta: ¿Cuánto es 1 más 12?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 1 menos 14?
+          Respuesta: El resultado es -13.
+          Pregunta: ¿Cuánto es 1 por 17?
+          Respuesta: El resultado es 17.
+          Pregunta: ¿Cuánto es 1 más 20?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 1 menos 22?
+          Respuesta: El resultado es -21.
+          Pregunta: ¿Cuánto es 2 por 0?
+          Respuesta: El resultado es 0.
+          Pregunta: ¿Cuánto es 2 más 3?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 2 menos 5?
+          Respuesta: El resultado es -3.
+          Pregunta: ¿Cuánto es 2 por 8?
+          Respuesta: El resultado es 16.
+          Pregunta: ¿Cuánto es 2 más 11?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 2 menos 13?
+          Respuesta: El resultado es -11.
+          Pregunta: ¿Cuánto es 2 por 16?
+          Respuesta: El resultado es 32.
+          Pregunta: ¿Cuánto es 2 más 19?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 2 menos 21?
+          Respuesta: El resultado es -19.
+          Pregunta: ¿Cuánto es 2 por 24?
+          Respuesta: El resultado es 48.
+          Pregunta: ¿Cuánto es 3 más 2?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 3 menos 4?
+          Respuesta: El resultado es -1.
+          Pregunta: ¿Cuánto es 3 por 7?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 3 más 10?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 3 menos 12?
+          Respuesta: El resultado es -9.
+          Pregunta: ¿Cuánto es 3 por 15?
+          Respuesta: El resultado es 45.
+          Pregunta: ¿Cuánto es 3 más 18?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 3 menos 20?
+          Respuesta: El resultado es -17.
+          Pregunta: ¿Cuánto es 3 por 23?
+          Respuesta: El resultado es 69.
+          Pregunta: ¿Cuánto es 4 más 1?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 4 menos 3?
+          Respuesta: El resultado es 1.
+          Pregunta: ¿Cuánto es 4 por 6?
+          Respuesta: El resultado es 24.
+          Pregunta: ¿Cuánto es 4 más 9?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 4 menos 11?
+          Respuesta: El resultado es -7.
+          Pregunta: ¿Cuánto es 4 por 14?
+          Respuesta: El resultado es 56.
+          Pregunta: ¿Cuánto es 4 más 17?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 4 menos 19?
+          Respuesta: El resultado es -15.
+          Pregunta: ¿Cuánto es 4 por 22?
+          Respuesta: El resultado es 88.
+          Pregunta: ¿Cuánto es 5 más 0?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 5 menos 2?
+          Respuesta: El resultado es 3.
+          Pregunta: ¿Cuánto es 5 por 5?
+          Respuesta: El resultado es 25.
+          Pregunta: ¿Cuánto es 5 más 8?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 5 menos 10?
+          Respuesta: El resultado es -5.
+          Pregunta: ¿Cuánto es 5 por 13?
+          Respuesta: El resultado es 65.
+          Pregunta: ¿Cuánto es 5 más 16?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 5 menos 18?
+          Respuesta: El resultado es -13.
+          Pregunta: ¿Cuánto es 5 por 21?
+          Respuesta: El resultado es 105.
+          Pregunta: ¿Cuánto es 5 más 24?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 6 menos 1?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 6 por 4?
+          Respuesta: El resultado es 24.
+          Pregunta: ¿Cuánto es 6 más 7?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 6 menos 9?
+          Respuesta: El resultado es -3.
+          Pregunta: ¿Cuánto es 6 por 12?
+          Respuesta: El resultado es 72.
+          Pregunta: ¿Cuánto es 6 más 15?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 6 menos 17?
+          Respuesta: El resultado es -11.
+          Pregunta: ¿Cuánto es 6 por 20?
+          Respuesta: El resultado es 120.
+          Pregunta: ¿Cuánto es 6 más 23?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 7 menos 0?
+          Respuesta: El resultado es 7.
+          Pregunta: ¿Cuánto es 7 por 3?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 7 más 6?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 7 menos 8?
+          Respuesta: El resultado es -1.
+          Pregunta: ¿Cuánto es 7 por 11?
+          Respuesta: El resultado es 77.
+          Pregunta: ¿Cuánto es 7 más 14?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 7 menos 16?
+          Respuesta: El resultado es -9.
+          Pregunta: ¿Cuánto es 7 por 19?
+          Respuesta: El resultado es 133.
+          Pregunta: ¿Cuánto es 7 más 22?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 7 menos 24?
+          Respuesta: El resultado es -17.
+          Pregunta: ¿Cuánto es 8 por 2?
+          Respuesta: El resultado es 16.
+          Pregunta: ¿Cuánto es 8 más 5?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 8 menos 7?
+          Respuesta: El resultado es 1.
+          Pregunta: ¿Cuánto es 8 por 10?
+          Respuesta: El resultado es 80.
+          Pregunta: ¿Cuánto es 8 más 13?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 8 menos 15?
+          Respuesta: El resultado es -7.
+          Pregunta: ¿Cuánto es 8 por 18?
+          Respuesta: El resultado es 144.
+          Pregunta: ¿Cuánto es 8 más 21?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 8 menos 23?
+          Respuesta: El resultado es -15.
+          Pregunta: ¿Cuánto es 9 por 1?
+          Respuesta: El resultado es 9.
+          Pregunta: ¿Cuánto es 9 más 4?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 9 menos 6?
+          Respuesta: El resultado es 3.
+          Pregunta: ¿Cuánto es 9 por 9?
+          Respuesta: El resultado es 81.
+          Pregunta: ¿Cuánto es 9 más 12?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 9 menos 14?
+          Respuesta: El resultado es -5.
+          Pregunta: ¿Cuánto es 9 por 17?
+          Respuesta: El resultado es 153.
+          Pregunta: ¿Cuánto es 9 más 20?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 9 menos 22?
+          Respuesta: El resultado es -13.
+          Pregunta: ¿Cuánto es 10 por 0?
+          Respuesta: El resultado es 0.
+          Pregunta: ¿Cuánto es 10 más 3?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 10 menos 5?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 10 por 8?
+          Respuesta: El resultado es 80.
+          Pregunta: ¿Cuánto es 10 más 11?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 10 menos 13?
+          Respuesta: El resultado es -3.
+          Pregunta: ¿Cuánto es 10 por 16?
+          Respuesta: El resultado es 160.
+          Pregunta: ¿Cuánto es 10 más 19?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 10 menos 21?
+          Respuesta: El resultado es -11.
+          Pregunta: ¿Cuánto es 10 por 24?
+          Respuesta: El resultado es 240.
+          Pregunta: ¿Cuánto es 11 más 2?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 11 menos 4?
+          Respuesta: El resultado es 7.
+          Pregunta: ¿Cuánto es 11 por 7?
+          Respuesta: El resultado es 77.
+          Pregunta: ¿Cuánto es 11 más 10?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 11 menos 12?
+          Respuesta: El resultado es -1.
+          Pregunta: ¿Cuánto es 11 por 15?
+          Respuesta: El resultado es 165.
+          Pregunta: ¿Cuánto es 11 más 18?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 11 menos 20?
+          Respuesta: El resultado es -9.
+          Pregunta: ¿Cuánto es 11 por 23?
+          Respuesta: El resultado es 253.
+          Pregunta: ¿Cuánto es 12 más 1?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 12 menos 3?
+          Respuesta: El resultado es 9.
+          Pregunta: ¿Cuánto es 12 por 6?
+          Respuesta: El resultado es 72.
+          Pregunta: ¿Cuánto es 12 más 9?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 12 menos 11?
+          Respuesta: El resultado es 1.
+          Pregunta: ¿Cuánto es 12 por 14?
+          Respuesta: El resultado es 168.
+          Pregunta: ¿Cuánto es 12 más 17?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 12 menos 19?
+          Respuesta: El resultado es -7.
+          Pregunta: ¿Cuánto es 12 por 22?
+          Respuesta: El resultado es 264.
+          Pregunta: ¿Cuánto es 13 más 0?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 13 menos 2?
+          Respuesta: El resultado es 11.
+          Pregunta: ¿Cuánto es 13 por 5?
+          Respuesta: El resultado es 65.
+          Pregunta: ¿Cuánto es 13 más 8?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 13 menos 10?
+          Respuesta: El resultado es 3.
+          Pregunta: ¿Cuánto es 13 por 13?
+          Respuesta: El resultado es 169.
+          Pregunta: ¿Cuánto es 13 más 16?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 13 menos 18?
+          Respuesta: El resultado es -5.
+          Pregunta: ¿Cuánto es 13 por 21?
+          Respuesta: El resultado es 273.
+          Pregunta: ¿Cuánto es 13 más 24?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 14 menos 1?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 14 por 4?
+          Respuesta: El resultado es 56.
+          Pregunta: ¿Cuánto es 14 más 7?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 14 menos 9?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 14 por 12?
+          Respuesta: El resultado es 168.
+          Pregunta: ¿Cuánto es 14 más 15?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 14 menos 17?
+          Respuesta: El resultado es -3.
+          Pregunta: ¿Cuánto es 14 por 20?
+          Respuesta: El resultado es 280.
+          Pregunta: ¿Cuánto es 14 más 23?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 15 menos 0?
+          Respuesta: El resultado es 15.
+          Pregunta: ¿Cuánto es 15 por 3?
+          Respuesta: El resultado es 45.
+          Pregunta: ¿Cuánto es 15 más 6?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 15 menos 8?
+          Respuesta: El resultado es 7.
+          Pregunta: ¿Cuánto es 15 por 11?
+          Respuesta: El resultado es 165.
+          Pregunta: ¿Cuánto es 15 más 14?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 15 menos 16?
+          Respuesta: El resultado es -1.
+          Pregunta: ¿Cuánto es 15 por 19?
+          Respuesta: El resultado es 285.
+          Pregunta: ¿Cuánto es 15 más 22?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 15 menos 24?
+          Respuesta: El resultado es -9.
+          Pregunta: ¿Cuánto es 16 por 2?
+          Respuesta: El resultado es 32.
+          Pregunta: ¿Cuánto es 16 más 5?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 16 menos 7?
+          Respuesta: El resultado es 9.
+          Pregunta: ¿Cuánto es 16 por 10?
+          Respuesta: El resultado es 160.
+          Pregunta: ¿Cuánto es 16 más 13?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 16 menos 15?
+          Respuesta: El resultado es 1.
+          Pregunta: ¿Cuánto es 16 por 18?
+          Respuesta: El resultado es 288.
+          Pregunta: ¿Cuánto es 16 más 21?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 16 menos 23?
+          Respuesta: El resultado es -7.
+          Pregunta: ¿Cuánto es 17 por 1?
+          Respuesta: El resultado es 17.
+          Pregunta: ¿Cuánto es 17 más 4?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 17 menos 6?
+          Respuesta: El resultado es 11.
+          Pregunta: ¿Cuánto es 17 por 9?
+          Respuesta: El resultado es 153.
+          Pregunta: ¿Cuánto es 17 más 12?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 17 menos 14?
+          Respuesta: El resultado es 3.
+          Pregunta: ¿Cuánto es 17 por 17?
+          Respuesta: El resultado es 289.
+          Pregunta: ¿Cuánto es 17 más 20?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 17 menos 22?
+          Respuesta: El resultado es -5.
+          Pregunta: ¿Cuánto es 18 por 0?
+          Respuesta: El resultado es 0.
+          Pregunta: ¿Cuánto es 18 más 3?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 18 menos 5?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 18 por 8?
+          Respuesta: El resultado es 144.
+          Pregunta: ¿Cuánto es 18 más 11?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 18 menos 13?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 18 por 16?
+          Respuesta: El resultado es 288.
+          Pregunta: ¿Cuánto es 18 más 19?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 18 menos 21?
+          Respuesta: El resultado es -3.
+          Pregunta: ¿Cuánto es 18 por 24?
+          Respuesta: El resultado es 432.
+          Pregunta: ¿Cuánto es 19 más 2?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 19 menos 4?
+          Respuesta: El resultado es 15.
+          Pregunta: ¿Cuánto es 19 por 7?
+          Respuesta: El resultado es 133.
+          Pregunta: ¿Cuánto es 19 más 10?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 19 menos 12?
+          Respuesta: El resultado es 7.
+          Pregunta: ¿Cuánto es 19 por 15?
+          Respuesta: El resultado es 285.
+          Pregunta: ¿Cuánto es 19 más 18?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 19 menos 20?
+          Respuesta: El resultado es -1.
+          Pregunta: ¿Cuánto es 19 por 23?
+          Respuesta: El resultado es 437.
+          Pregunta: ¿Cuánto es 20 más 1?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 20 menos 3?
+          Respuesta: El resultado es 17.
+          Pregunta: ¿Cuánto es 20 por 6?
+          Respuesta: El resultado es 120.
+          Pregunta: ¿Cuánto es 20 más 9?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 20 menos 11?
+          Respuesta: El resultado es 9.
+          Pregunta: ¿Cuánto es 20 por 14?
+          Respuesta: El resultado es 280.
+          Pregunta: ¿Cuánto es 20 más 17?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 20 menos 19?
+          Respuesta: El resultado es 1.
+          Pregunta: ¿Cuánto es 20 por 22?
+          Respuesta: El resultado es 440.
+          Pregunta: ¿Cuánto es 21 más 0?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 21 menos 2?
+          Respuesta: El resultado es 19.
+          Pregunta: ¿Cuánto es 21 por 5?
+          Respuesta: El resultado es 105.
+          Pregunta: ¿Cuánto es 21 más 8?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 21 menos 10?
+          Respuesta: El resultado es 11.
+          Pregunta: ¿Cuánto es 21 por 13?
+          Respuesta: El resultado es 273.
+          Pregunta: ¿Cuánto es 21 más 16?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 21 menos 18?
+          Respuesta: El resultado es 3.
+          Pregunta: ¿Cuánto es 21 por 21?
+          Respuesta: El resultado es 441.
+          Pregunta: ¿Cuánto es 21 más 24?
+          Respuesta: El resultado es 45.
+          Pregunta: ¿Cuánto es 22 menos 1?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 22 por 4?
+          Respuesta: El resultado es 88.
+          Pregunta: ¿Cuánto es 22 más 7?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 22 menos 9?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 22 por 12?
+          Respuesta: El resultado es 264.
+          Pregunta: ¿Cuánto es 22 más 15?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 22 menos 17?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 22 por 20?
+          Respuesta: El resultado es 440.
+          Pregunta: ¿Cuánto es 22 más 23?
+          Respuesta: El resultado es 45.
+          Pregunta: ¿Cuánto es 23 menos 0?
+          Respuesta: El resultado es 23.
+          Pregunta: ¿Cuánto es 23 por 3?
+          Respuesta: El resultado es 69.
+          Pregunta: ¿Cuánto es 23 más 6?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 23 menos 8?
+          Respuesta: El resultado es 15.
+          Pregunta: ¿Cuánto es 23 por 11?
+          Respuesta: El resultado es 253.
+          Pregunta: ¿Cuánto es 23 más 14?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 23 menos 16?
+          Respuesta: El resultado es 7.
+          Pregunta: ¿Cuánto es 23 por 19?
+          Respuesta: El resultado es 437.
+          Pregunta: ¿Cuánto es 23 más 22?
+          Respuesta: El resultado es 45.
+          Pregunta: ¿Cuánto es 23 menos 24?
+          Respuesta: El resultado es -1.
+          Pregunta: ¿Cuánto es 24 por 2?
+          Respuesta: El resultado es 48.
+          Pregunta: ¿Cuánto es 24 más 5?
+          Respuesta: El resultado es 29.
+          Pregunta: ¿Cuánto es 24 menos 7?
+          Respuesta: El resultado es 17.
+          Pregunta: ¿Cuánto es 24 por 10?
+          Respuesta: El resultado es 240.
+          Pregunta: ¿Cuánto es 24 más 13?
+          Respuesta: El resultado es 37.
+          Pregunta: ¿Cuánto es 24 menos 15?
+          Respuesta: El resultado es 9.
+          Pregunta: ¿Cuánto es 24 por 18?
+          Respuesta: El resultado es 432.
+          Pregunta: ¿Cuánto es 24 más 21?
+          Respuesta: El resultado es 45.
+          Pregunta: ¿Cuánto es 24 menos 23?
+          Respuesta: El resultado es 1.
+          Pregunta: ¿Cuánto es 5 dividido por 1?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 13 dividido por 1?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 21 dividido por 1?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 8 dividido por 2?
+          Respuesta: El resultado es 4.
+          Pregunta: ¿Cuánto es 24 dividido por 2?
+          Respuesta: El resultado es 12.
+          Pregunta: ¿Cuánto es 40 dividido por 2?
+          Respuesta: El resultado es 20.
+          Pregunta: ¿Cuánto es 9 dividido por 3?
+          Respuesta: El resultado es 3.
+          Pregunta: ¿Cuánto es 33 dividido por 3?
+          Respuesta: El resultado es 11.
+          Pregunta: ¿Cuánto es 57 dividido por 3?
+          Respuesta: El resultado es 19.
+          Pregunta: ¿Cuánto es 8 dividido por 4?
+          Respuesta: El resultado es 2.
+          Pregunta: ¿Cuánto es 40 dividido por 4?
+          Respuesta: El resultado es 10.
+          Pregunta: ¿Cuánto es 72 dividido por 4?
+          Respuesta: El resultado es 18.
+          Pregunta: ¿Cuánto es 5 dividido por 5?
+          Respuesta: El resultado es 1.
+          Pregunta: ¿Cuánto es 45 dividido por 5?
+          Respuesta: El resultado es 9.
+          Pregunta: ¿Cuánto es 85 dividido por 5?
+          Respuesta: El resultado es 17.
+          Pregunta: ¿Cuánto es 125 dividido por 5?
+          Respuesta: El resultado es 25.
+          Pregunta: ¿Cuánto es 48 dividido por 6?
+          Respuesta: El resultado es 8.
+          Pregunta: ¿Cuánto es 96 dividido por 6?
+          Respuesta: El resultado es 16.
+          Pregunta: ¿Cuánto es 144 dividido por 6?
+          Respuesta: El resultado es 24.
+          Pregunta: ¿Cuánto es 49 dividido por 7?
+          Respuesta: El resultado es 7.
+          Pregunta: ¿Cuánto es 105 dividido por 7?
+          Respuesta: El resultado es 15.
+          Pregunta: ¿Cuánto es 161 dividido por 7?
+          Respuesta: El resultado es 23.
+          Pregunta: ¿Cuánto es 48 dividido por 8?
+          Respuesta: El resultado es 6.
+          Pregunta: ¿Cuánto es 112 dividido por 8?
+          Respuesta: El resultado es 14.
+          Pregunta: ¿Cuánto es 176 dividido por 8?
+          Respuesta: El resultado es 22.
+          Pregunta: ¿Cuánto es 45 dividido por 9?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 117 dividido por 9?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 189 dividido por 9?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 40 dividido por 10?
+          Respuesta: El resultado es 4.
+          Pregunta: ¿Cuánto es 120 dividido por 10?
+          Respuesta: El resultado es 12.
+          Pregunta: ¿Cuánto es 200 dividido por 10?
+          Respuesta: El resultado es 20.
+          Pregunta: ¿Cuánto es 33 dividido por 11?
+          Respuesta: El resultado es 3.
+          Pregunta: ¿Cuánto es 121 dividido por 11?
+          Respuesta: El resultado es 11.
+          Pregunta: ¿Cuánto es 209 dividido por 11?
+          Respuesta: El resultado es 19.
+          Pregunta: ¿Cuánto es 24 dividido por 12?
+          Respuesta: El resultado es 2.
+          Pregunta: ¿Cuánto es 120 dividido por 12?
+          Respuesta: El resultado es 10.
+          Pregunta: ¿Cuánto es 216 dividido por 12?
+          Respuesta: El resultado es 18.
+          Pregunta: ¿Cuánto es 13 dividido por 13?
+          Respuesta: El resultado es 1.
+          Pregunta: ¿Cuánto es 117 dividido por 13?
+          Respuesta: El resultado es 9.
+          Pregunta: ¿Cuánto es 221 dividido por 13?
+          Respuesta: El resultado es 17.
+          Pregunta: ¿Cuánto es 325 dividido por 13?
+          Respuesta: El resultado es 25.
+          Pregunta: ¿Cuánto es 112 dividido por 14?
+          Respuesta: El resultado es 8.
+          Pregunta: ¿Cuánto es 224 dividido por 14?
+          Respuesta: El resultado es 16.
+          Pregunta: ¿Cuánto es 336 dividido por 14?
+          Respuesta: El resultado es 24.
+          Pregunta: ¿Cuánto es 105 dividido por 15?
+          Respuesta: El resultado es 7.
+          Pregunta: ¿Cuánto es 225 dividido por 15?
+          Respuesta: El resultado es 15.
+          Pregunta: ¿Cuánto es 345 dividido por 15?
+          Respuesta: El resultado es 23.
+          Pregunta: ¿Cuánto es 96 dividido por 16?
+          Respuesta: El resultado es 6.
+          Pregunta: ¿Cuánto es 224 dividido por 16?
+          Respuesta: El resultado es 14.
+          Pregunta: ¿Cuánto es 352 dividido por 16?
+          Respuesta: El resultado es 22.
+          Pregunta: ¿Cuánto es 85 dividido por 17?
+          Respuesta: El resultado es 5.
+          Pregunta: ¿Cuánto es 221 dividido por 17?
+          Respuesta: El resultado es 13.
+          Pregunta: ¿Cuánto es 357 dividido por 17?
+          Respuesta: El resultado es 21.
+          Pregunta: ¿Cuánto es 72 dividido por 18?
+          Respuesta: El resultado es 4.
+          Pregunta: ¿Cuánto es 216 dividido por 18?
+          Respuesta: El resultado es 12.
+          Pregunta: ¿Cuánto es 360 dividido por 18?
+          Respuesta: El resultado es 20.
+          Pregunta: ¿Cuánto es 57 dividido por 19?
+          Respuesta: El resultado es 3.
+          Pregunta: ¿Cuánto es 209 dividido por 19?
+          Respuesta: El resultado es 11.
+          Pregunta: ¿Cuánto es 361 dividido por 19?
+          Respuesta: El resultado es 19.
+          Pregunta: ¿Cuánto es 40 dividido por 20?
+          Respuesta: El resultado es 2.
+          Pregunta: ¿Cuánto es 200 dividido por 20?
+          Respuesta: El resultado es 10.
+          Pregunta: ¿Cuánto es 360 dividido por 20?
+          Respuesta: El resultado es 18.
+          Pregunta: ¿Cuánto es 21 dividido por 21?
+          Respuesta: El resultado es 1.
+          Pregunta: ¿Cuánto es 189 dividido por 21?
+          Respuesta: El resultado es 9.
+          Pregunta: ¿Cuánto es 357 dividido por 21?
+          Respuesta: El resultado es 17.
+          OMNIX_EOF
+      - run: OMP_NUM_THREADS=2 python train.py
+      - run: OMP_NUM_THREADS=2 python export_browser.py
+      - run: |
+          python -c "import onnxruntime as o,numpy as n,json; s=o.InferenceSession('omnix.onnx'); assert s.run(None,{'tokens':n.zeros((1,64),dtype=n.int64)})[0].shape[-1]==len(json.load(open('vocab.json')))"
+          mkdir -p site
+          cp index.html logo.css omnix.onnx vocab.json site/
+          sed -i 's/Modelo listo/Modelo listo - Alpha 0.6.1/g; s/omnix\.onnx/omnix.onnx?v=061c/g; s/vocab\.json/vocab.json?v=061c/g' site/index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: /tmp/site
+          path: site
       - uses: actions/deploy-pages@v4
