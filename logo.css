@@ -1,0 +1,7 @@
+.omnix-core { width: 120px; height: 120px; background: #000; border-radius: 50%; }
+.omnix-core .ring { transform-origin: 60px 60px; }
+.omnix-core.loading .red { animation: orbit 3s linear infinite; }
+.omnix-core.loading .cyan { animation: orbit 5s linear infinite reverse; }
+.omnix-core.loading .wave { animation: orbit 8s linear infinite; }
+@keyframes orbit { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .omnix-core.loading .ring { animation: none; } }
