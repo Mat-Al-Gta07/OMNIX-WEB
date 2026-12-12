@@ -19,6 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
+          base64 -d model.b64 > omnix.onnx
           test -s omnix.onnx
           test -s vocab.json
           mkdir -p site
