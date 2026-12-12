@@ -27,7 +27,7 @@ jobs:
           cp index.html logo.css /tmp/site/
           cp "$(find /tmp/model -name omnix.onnx -print -quit)" /tmp/site/omnix.onnx
           cp "$(find /tmp/model -name vocab.json -print -quit)" /tmp/site/vocab.json
-          sed -i 's/omnix\.onnx/omnix.onnx?v=06/g; s/vocab\.json/vocab.json?v=06/g' /tmp/site/index.html
+          sed -i 's/omnix\.onnx/omnix.onnx?v=061/g; s/vocab\.json/vocab.json?v=061/g' /tmp/site/index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
