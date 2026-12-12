@@ -5,24 +5,211 @@ on:
       - '.github/workflows/publish-alpha-04.yml'
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
 jobs:
   publish:
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - name: Download trained model
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh run download 48922963894 --repo Mat-Al-Gta07/OMNIX-AI --name omnix-web --dir /tmp/omnix
-      - name: Install matching model and vocabulary
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install onnx onnxruntime
+      - name: Rebuild Alpha 0.4 locally
         run: |
-          cp "$(find /tmp/omnix -name omnix.onnx -print -quit)" omnix.onnx
-          cp "$(find /tmp/omnix -name vocab.json -print -quit)" vocab.json
-          test -s omnix.onnx
-          python -m json.tool vocab.json >/dev/null
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add omnix.onnx vocab.json
-          git diff --cached --quiet || git commit -m "Publish OMNIX Alpha 0.4 model"
-          git push
+          mkdir -p /tmp/omnix
+          cat > /tmp/omnix/train.py <<'OMNIX_EOF'
+          import torch
+          from torch import nn
+          from pathlib import Path
+          import random
+          torch.manual_seed(42)
+          random.seed(42)
+          DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+          CONTEXT = 64
+          class Omnix(nn.Module):
+              def __init__(self,vocab):
+                  super().__init__()
+                  self.token=nn.Embedding(vocab,192)
+                  self.position=nn.Embedding(CONTEXT,192)
+                  self.layers=nn.TransformerEncoder(nn.TransformerEncoderLayer(192,6,384,batch_first=True,dropout=0.0),3)
+                  self.output=nn.Linear(192,vocab)
+              def forward(self,x):
+                  n=x.shape[1]
+                  h=self.token(x)+self.position(torch.arange(n,device=x.device))
+                  mask=torch.ones(n,n,device=x.device,dtype=torch.bool).triu(1)
+                  return self.output(self.layers(h,mask=mask))
+          def main():
+              lines=Path("corpus.txt").read_text(encoding="utf-8").splitlines()
+              pairs=[(lines[i][10:],lines[i+1][11:]) for i in range(0,len(lines)-1,2) if lines[i].startswith("Pregunta: ") and lines[i+1].startswith("Respuesta: ")]
+              examples=[]
+              for q,a in pairs:
+                  for variant in {q,q.lower(),q.replace("¿",""),q.lower().replace("¿",""),"Hola, "+q.lower()}:
+                      examples.append(("Pregunta: "+variant+"\nRespuesta: ",a+"\n"))
+              chars=sorted(set("".join(q+a for q,a in examples)+" "))
+              lookup={c:i for i,c in enumerate(chars)}
+              xs=[];ys=[]
+              for q,a in examples:
+                  for i,c in enumerate(a):
+                      seq=(q+a[:i])[-CONTEXT:].rjust(CONTEXT)
+                      xs.append([lookup[k] for k in seq]);ys.append(lookup[c])
+              x=torch.tensor(xs,device=DEVICE);y=torch.tensor(ys,device=DEVICE)
+              model=Omnix(len(chars)).to(DEVICE)
+              opt=torch.optim.AdamW(model.parameters(),lr=0.0006)
+              for step in range(1200):
+                  idx=torch.randint(len(x),(16,),device=DEVICE)
+                  loss=nn.functional.cross_entropy(model(x[idx])[:,-1],y[idx])
+                  opt.zero_grad();loss.backward();opt.step()
+                  if step%100==0: print(step,loss.item(),flush=True)
+              model.eval()
+              torch.save({"weights":model.state_dict(),"chars":chars},"omnix.pt")
+              with torch.no_grad():
+                  for q in ["Hola","¿Quién sos?","Hola, ¿quien sos?","¿Qué es una célula?"]:
+                      s="Pregunta: "+q+"\nRespuesta: ";out=""
+                      for _ in range(80):
+                          seq=(s+out)[-CONTEXT:].rjust(CONTEXT)
+                          j=model(torch.tensor([[lookup.get(c,lookup[" "]) for c in seq]],device=DEVICE))[0,-1].argmax().item()
+                          if chars[j]=="\n":break
+                          out+=chars[j]
+                      print(q,repr(out),flush=True)
+          if __name__=="__main__":main()
+          OMNIX_EOF
+          cat > /tmp/omnix/export_browser.py <<'OMNIX_EOF'
+          import json
+          import torch
+          from train import Omnix, CONTEXT
+          checkpoint = torch.load("omnix.pt", map_location="cpu", weights_only=True)
+          chars = checkpoint["chars"]
+          model = Omnix(len(chars))
+          model.load_state_dict(checkpoint["weights"])
+          model.eval()
+          torch.onnx.export(model, torch.zeros((1, CONTEXT), dtype=torch.long), "omnix.onnx", input_names=["tokens"], output_names=["logits"], opset_version=17, dynamo=False)
+          with open("vocab.json","w",encoding="utf-8") as f:
+              json.dump(chars,f,ensure_ascii=False)
+          OMNIX_EOF
+          cat > /tmp/omnix/corpus.txt <<'OMNIX_EOF'
+          Pregunta: Hola
+          Respuesta: Hola, soy OMNIX. ¿En qué puedo ayudarte?
+          Pregunta: ¿Quién sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: ¿Cómo te llamás?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: ¿Cómo estás?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: ¿Qué podés hacer?
+          Respuesta: Puedo generar texto y responder algunas preguntas sencillas.
+          Pregunta: Gracias
+          Respuesta: De nada.
+          Pregunta: Adiós
+          Respuesta: Hasta luego.
+          Pregunta: ¿Cuánto es dos más dos?
+          Respuesta: Cuatro.
+          Pregunta: ¿Qué es una célula?
+          Respuesta: Es la unidad básica de los seres vivos.
+          Pregunta: ¿Qué es el Sol?
+          Respuesta: Es una estrella.
+          Pregunta: ¿Qué es la Tierra?
+          Respuesta: Es el planeta donde vivimos.
+          Pregunta: ¿Qué es el básquet?
+          Respuesta: Es un deporte de equipo.
+          Pregunta: ¿Qué es un simulador?
+          Respuesta: Es un sistema que representa una situación real.
+          Pregunta: ¿Sabés todo?
+          Respuesta: No. Puedo equivocarme y todavía estoy aprendiendo.
+          Pregunta: ¿Qué es el agua?
+          Respuesta: Es una sustancia formada por hidrógeno y oxígeno.
+          Pregunta: Buen día
+          Respuesta: Buen día. ¿Cómo puedo ayudarte?
+          Pregunta: Buenas noches
+          Respuesta: Buenas noches.
+          Pregunta: ¿Quién eres?
+          Respuesta: Soy OMNIX, un modelo experimental.
+          Pregunta: ¿Qué es estudiar?
+          Respuesta: Es aprender mediante la práctica y la lectura.
+          Pregunta: ¿Qué es una computadora?
+          Respuesta: Es una máquina que procesa información.
+          Pregunta: Buenas
+          Respuesta: Hola, soy OMNIX.
+          Pregunta: Hola, ¿quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Quién sos
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Quien sos?
+          Respuesta: Soy OMNIX, un asistente experimental.
+          Pregunta: Qué sos
+          Respuesta: Soy un modelo de inteligencia artificial experimental.
+          Pregunta: ¿Sos una persona?
+          Respuesta: No, soy un modelo de inteligencia artificial.
+          Pregunta: ¿Cómo funciona OMNIX?
+          Respuesta: Genero texto a partir de patrones aprendidos durante el entrenamiento.
+          Pregunta: ¿Podés equivocarte?
+          Respuesta: Sí, puedo cometer errores.
+          Pregunta: ¿Qué significa IA?
+          Respuesta: Inteligencia artificial.
+          Pregunta: ¿Qué es un átomo?
+          Respuesta: Es una unidad básica de la materia.
+          Pregunta: ¿Qué es una planta?
+          Respuesta: Es un ser vivo que generalmente realiza fotosíntesis.
+          Pregunta: ¿Qué es la Luna?
+          Respuesta: Es el satélite natural de la Tierra.
+          Pregunta: ¿Qué es un planeta?
+          Respuesta: Es un cuerpo celeste que orbita una estrella.
+          Pregunta: ¿Qué es la gravedad?
+          Respuesta: Es la atracción entre cuerpos con masa.
+          Pregunta: ¿Qué es la historia?
+          Respuesta: Es el estudio del pasado humano.
+          Pregunta: ¿Qué es la geografía?
+          Respuesta: Es el estudio del espacio geográfico.
+          Pregunta: ¿Qué es un libro?
+          Respuesta: Es una obra escrita que puede contener información o historias.
+          Pregunta: ¿Qué es el deporte?
+          Respuesta: Es una actividad física que puede tener reglas y competencias.
+          Pregunta: ¿Qué es un videojuego?
+          Respuesta: Es un juego interactivo digital.
+          Pregunta: ¿Qué es un teclado?
+          Respuesta: Es un dispositivo que permite introducir texto.
+          Pregunta: ¿Qué es internet?
+          Respuesta: Es una red mundial de redes informáticas.
+          Pregunta: ¿Qué es una palabra?
+          Respuesta: Es una unidad del lenguaje.
+          Pregunta: ¿Qué es una oración?
+          Respuesta: Es una unidad gramatical con sentido.
+          Pregunta: Muchas gracias
+          Respuesta: De nada.
+          Pregunta: Hasta mañana
+          Respuesta: Hasta mañana.
+          Pregunta: No entiendo
+          Respuesta: Puedo intentar explicarlo de otra manera.
+          Pregunta: ¿Me ayudás?
+          Respuesta: Sí, contame qué necesitás.
+          Pregunta: ¿Qué tal?
+          Respuesta: Estoy listo para ayudarte.
+          Pregunta: ¿Cuál es tu nombre?
+          Respuesta: Me llamo OMNIX.
+          Pregunta: ¿Eres una inteligencia artificial?
+          Respuesta: Sí, soy un modelo experimental.
+          OMNIX_EOF
+          cd /tmp/omnix
+          OMP_NUM_THREADS=2 python train.py
+          OMP_NUM_THREADS=2 python export_browser.py
+      - name: Prepare website
+        run: |
+          mkdir -p /tmp/site
+          cp index.html logo.css /tmp/site/
+          cp /tmp/omnix/omnix.onnx /tmp/omnix/vocab.json /tmp/site/
+          python -c "import onnxruntime as o,numpy as n; s=o.InferenceSession('/tmp/site/omnix.onnx'); print(s.run(None,{'tokens':n.zeros((1,64),dtype=n.int64)})[0].shape)"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: /tmp/site
+      - uses: actions/deploy-pages@v4
+        id: deployment
