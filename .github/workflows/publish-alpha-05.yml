@@ -1,0 +1,35 @@
+name: Publicar Alpha 0.5
+on:
+  push:
+    paths:
+      - '.github/workflows/publish-alpha-05.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retrieve trained model
+        run: |
+          curl --fail --location --retry 3 'https://nightly.link/Mat-Al-Gta07/OMNIX-AI/actions/runs/48924203971/omnix-web.zip' -o /tmp/model.zip
+          echo '3e914316bbbf82605c49e2b944b961d75b62490db9b3962cc4660f242638016b  /tmp/model.zip' | sha256sum -c -
+          mkdir -p /tmp/model /tmp/site
+          unzip /tmp/model.zip -d /tmp/model
+          cp index.html logo.css /tmp/site/
+          cp "$(find /tmp/model -name omnix.onnx -print -quit)" /tmp/site/omnix.onnx
+          cp "$(find /tmp/model -name vocab.json -print -quit)" /tmp/site/vocab.json
+          sed -i 's/omnix\.onnx/omnix.onnx?v=05/g; s/vocab\.json/vocab.json?v=05/g' /tmp/site/index.html
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: /tmp/site
+      - uses: actions/deploy-pages@v4
