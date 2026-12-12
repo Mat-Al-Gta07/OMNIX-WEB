@@ -1,4 +1,4 @@
-name: Publicar Alpha 0.6
+name: Publicar Alpha 0.6.1
 on:
   push:
     paths:
@@ -25,10 +25,11 @@ jobs:
           mkdir -p /tmp/model /tmp/site
           unzip /tmp/model.zip -d /tmp/model
           cp index.html logo.css /tmp/site/
+          sed -i 's/Modelo listo/Modelo listo - Alpha 0.6.1/g' /tmp/site/index.html
           sed -i 's/Modelo listo/Modelo listo — Alpha 0.6.1/g' /tmp/site/index.html
           cp "$(find /tmp/model -name omnix.onnx -print -quit)" /tmp/site/omnix.onnx
           cp "$(find /tmp/model -name vocab.json -print -quit)" /tmp/site/vocab.json
-          sed -i 's/omnix\.onnx/omnix.onnx?v=061b/g; s/vocab\.json/vocab.json?v=061b/g' /tmp/site/index.html
+          sed -i 's/omnix\.onnx/omnix.onnx?v=061bb/g; s/vocab\.json/vocab.json?v=061bb/g' /tmp/site/index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
